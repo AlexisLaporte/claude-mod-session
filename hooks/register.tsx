@@ -203,6 +203,87 @@ async function readFiche($: any, name: string | undefined): Promise<Fiche | null
   return { ...role, text: await $.fs.read(role.path), mtimeMs }
 }
 
+// ---------- Annuaire des rôles ----------
+
+const PHRASE_MAX = 160
+
+// La phrase « Rôle : … » d'une fiche, coupée ; '' si la fiche n'en a pas.
+async function phraseOf($: any, role: Role): Promise<string> {
+  const text: string = await $.fs.read(role.path).catch(() => '')
+  const line = text.split('\n').find(one => /^Rôle\s*:/.test(one.trim()))
+  const phrase = (line ?? '').replace(/^\s*Rôle\s*:\s*/, '').trim()
+  return phrase.length > PHRASE_MAX ? `${phrase.slice(0, PHRASE_MAX - 1)}…` : phrase
+}
+
+// Où en est le rôle : ouvert par une session vivante, tenu par une session fermée, ou par personne.
+function holderOf(role: Role, all: Entry[], now: number) {
+  const holders = all.filter(one => one.role && key(one.role) === key(role.name))
+  if (holders.some(one => isAlive(one, now))) return 'ouverte'
+  return holders.length ? 'fermée' : 'personne'
+}
+
+async function directoryLines($: any, list: Role[], withState: boolean): Promise<string[]> {
+  const now = await $.clock.now()
+  const all = withState ? await entries($) : []
+  const lines: string[] = []
+  for (const one of list) {
+    const phrase = await phraseOf($, one)
+    const state = withState ? ` · ${holderOf(one, all, now)}` : ''
+    lines.push(`- ${one.name}${one.group ? ` (${one.group})` : ' (transverse)'}${state}${phrase ? ` — ${phrase}` : ''}`)
+  }
+  return lines
+}
+
+// L'annuaire injecté : les rôles du groupe de la session (sans état, qui change
+// sans cesse et ferait renvoyer le texte). '' sans groupe de fiches.
+type Directory = { path: string; text: string; signature: string }
+let directory: Directory | null = null
+
+async function buildDirectory($: any): Promise<Directory | null> {
+  const all = await roles($)
+  const group = focusGroup(all)
+  if (!group) return null
+  const mine = all.filter(one => one.group === group && one.path !== S.fiche?.path)
+  if (!mine.length) return null
+  const stamps: string[] = []
+  for (const one of mine) stamps.push(`${one.path}:${(await $.fs.stat(one.path)).mtimeMs}`)
+  const others = all.length - mine.length - (S.fiche ? 1 : 0)
+  const text = `# Annuaire des rôles du groupe « ${group} »\n` +
+    `(les autres sessions de ton groupe, par leur rôle ; écris-leur avec l'outil ${WRITE_TOOL}. ` +
+    `Leur état et les ${others} autres rôles : outil ${ROLE_TOOL}, paramètre « cherche » ; une fiche entière : paramètre « lire ».)\n\n` +
+    (await directoryLines($, mine, false)).join('\n')
+  return { path: `${S.rolesDir}/${group}/_ANNUAIRE.md`, text, signature: stamps.join('|') }
+}
+
+// Recalcule l'annuaire ; si les fiches du groupe ont changé, le redemande au moteur.
+async function refreshDirectory($: any) {
+  const next = await buildDirectory($)
+  if (next?.signature === directory?.signature && next?.path === directory?.path) return
+  directory = next
+  $.ui.invalidate('prompt.context')
+}
+
+// Les rôles qui contiennent ce texte (nom, groupe ou phrase), avec leur état ; « * » : tous.
+async function searchRoles($: any, wanted: string): Promise<string> {
+  const all = await roles($)
+  const lines = await directoryLines($, all, true)
+  const term = key(wanted.trim())
+  // Chaque mot cherché doit commencer un mot de la ligne : « ci » trouve « CI/CD », pas « financière ».
+  const words = term.split(/[^\p{L}\p{N}]+/u).filter(Boolean)
+  const matches = (line: string) => {
+    const own = key(line).split(/[^\p{L}\p{N}]+/u)
+    return words.every(word => own.some(one => one.startsWith(word)))
+  }
+  const found = term === '*' || !words.length ? lines : lines.filter(matches)
+  return found.length ? `${found.length} rôle(s) :\n${found.join('\n')}` : `Aucun rôle ne contient « ${wanted} ». « * » pour tous.`
+}
+
+async function readRole($: any, name: string): Promise<string> {
+  const role = await findRole($, name)
+  if (!role) throw new Error(`Pas de fiche « ${name} ». Outil ${ROLE_TOOL}, paramètre « cherche », pour les trouver.`)
+  return `${role.path}\n\n${await $.fs.read(role.path)}`
+}
+
 function roleLabel(role: Role) {
   return role.group ? `${role.name} (groupe ${role.group})` : `${role.name} (transverse)`
 }
@@ -332,10 +413,6 @@ async function entries($: any): Promise<Entry[]> {
     if (one.kind !== 'file' || !one.name.endsWith('.json')) continue
     const entry: Entry | undefined = await readJson($, `${dir}/${one.name}`)
     if (!entry?.sid) continue
-    // Inscription de l'ancien mod (champ « kitty », avant le 25/11/2026) : à
-    // retirer dès que toutes les sessions tournent sur ce mod.
-    const old = (entry as any).kitty
-    if (!entry.term && old) entry.term = { place: old, window: `${old.listen}#${old.started}#${old.os}`, order: old.tabIndex }
     const isEmpty = !entry.transcript || !(await $.fs.exists(entry.transcript))
     if (isEmpty && entry.sid !== S.sid) continue
     all.push(entry)
@@ -603,6 +680,7 @@ async function tick($: any) {
   }
   await refreshFiche($)
   await syncGroup($)
+  await refreshDirectory($)
   await writeEntry($)
   await showStatus($)
   await deliverMail($)
@@ -969,13 +1047,16 @@ export const register: Register = on => {
     await $.tool.register({
       name: ROLE_TOOL,
       isDeferred: false,
-      description: 'Le rôle de cette session (sa fiche .claude/roles/[<groupe>/]<rôle>.md, chargée comme consigne ; la session prend le nom du rôle). '
+      description: 'Les rôles des sessions du poste : prendre le sien, chercher qui tient quoi (cherche), lire une fiche (lire). '
+        + 'Le rôle de cette session (sa fiche .claude/roles/[<groupe>/]<rôle>.md, chargée comme consigne ; la session prend le nom du rôle). '
         + 'Sans nom : le rôle en place et les fiches disponibles. Avec un nom : prend ce rôle ; changer de rôle demande l\'accord de la personne. '
         + 'Fiche absente : l\'outil dit où l\'écrire, à rédiger avec la personne avant de rappeler l\'outil.',
       inputSchema: {
         type: 'object',
         properties: {
           nom: { type: 'string', description: 'Nom du rôle à prendre (ex. « ol cto ») ; vide pour voir le rôle en place et les fiches' },
+          cherche: { type: 'string', description: 'Au lieu de prendre un rôle : les rôles de tous les groupes dont le nom, le groupe ou la phrase contient ce texte (« * » : tous), avec leur état (ouverte, fermée, personne)' },
+          lire: { type: 'string', description: 'Au lieu de prendre un rôle : le texte entier de la fiche de ce rôle' },
         },
       },
     })
@@ -1026,6 +1107,8 @@ export const register: Register = on => {
 
   on('tool.run', { tool: 'mcp__session__role' as any }, async ($, e: any) => {
     try {
+      if (e.cherche !== undefined) return { result: await searchRoles($, String(e.cherche)) }
+      if (e.lire !== undefined) return { result: await readRole($, String(e.lire)) }
       return { result: await takeRole($, String(e.nom ?? '')) }
     } catch (err: any) {
       return { deny: err?.message ?? String(err) }
@@ -1035,9 +1118,14 @@ export const register: Register = on => {
   on('prompt.context', async ($, e, next) => {
     const out = await next(e)
     await refreshFiche($)
-    if (!S.fiche) return out
-    const files = (out.instructionFiles ?? e.instructionFiles ?? []).filter((one: any) => one.path !== S.fiche!.path)
-    return { ...out, instructionFiles: [...files, { path: S.fiche.path, kind: 'user', content: ficheText() }] }
+    await refreshDirectory($)
+    // La fiche de la session et l'annuaire de son groupe, chacun s'il existe.
+    const added: { path: string; kind: 'user'; content: string }[] = []
+    if (S.fiche) added.push({ path: S.fiche.path, kind: 'user', content: ficheText() })
+    if (directory) added.push({ path: directory.path, kind: 'user', content: directory.text })
+    if (!added.length) return out
+    const files = (out.instructionFiles ?? e.instructionFiles ?? []).filter((one: any) => !added.some(mine => mine.path === one.path))
+    return { ...out, instructionFiles: [...files, ...added] }
   })
 
   // Au travail : un tour de la session elle-même (pas d'un sous-agent) est en cours.
