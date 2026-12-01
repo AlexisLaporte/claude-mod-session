@@ -25,11 +25,17 @@ type Place = { place: unknown; window: string; order: number }
 type Entry = {
   sid: string; name?: string; role?: string; rolesDir?: string; group?: string; cwd: string
   profile: string; transcript: string; term?: Place; at: number; busy: boolean; closedAt?: number
-  waiting?: 'question' | 'réponse'; waitingSince?: number
+  waiting?: 'question' | 'réponse'; waitingSince?: number; goal?: string
 }
 // group : le sous-dossier de la fiche ; '' pour une fiche transverse (à la racine).
 type Role = { name: string; group: string; path: string }
-type Fiche = Role & { text: string; mtimeMs: number }
+type Fiche = Role & { text: string; mtimeMs: number; goals: Goals; goalMtimeMs: number }
+// L'objectif du moment d'un rôle, à côté de sa fiche (« <rôle>.goal.json ») :
+// un ou deux actifs, posés par la personne ou par le superviseur du rôle, et
+// l'historique des derniers, en ajout seulement.
+type Goal = { titre: string; texte?: string; posePar: string; le: string; echeance?: string; lien?: string }
+type PastGoal = Goal & { etat: 'atteint' | 'abandonné'; fin: string; raison?: string }
+type Goals = { actifs: Goal[]; historique: PastGoal[] }
 
 const BEAT_MS = 5000
 const TERM_MS = 30000
@@ -55,7 +61,7 @@ const S: {
   sid: string; home: string; base: string; cwd: string; profile: string; transcript: string
   name?: string; role?: string; group?: string; dirGroup?: string; rolesDir: string; fiche: Fiche | null
   term?: Place; termAt: number; busy: boolean; pendingName?: string; creating?: string; isOneShot?: boolean
-  askingSince?: number; doneAt?: number; renameAt?: number; isMailTurn?: boolean
+  askingSince?: number; doneAt?: number; renameAt?: number; isMailTurn?: boolean; wokenAt?: number; lastTurnAt?: number
 } = { sid: '', home: '', base: '', cwd: '', profile: '', transcript: '', rolesDir: '', fiche: null, termAt: 0, busy: false }
 
 function key(name: string) {
@@ -125,8 +131,8 @@ async function where($: any): Promise<Place | undefined> {
 // ---------- Rôles ----------
 
 // Le premier « rel » en remontant depuis le dossier de la session ; '' sinon.
-async function findUp($: any, rel: string): Promise<string> {
-  let dir: string = S.cwd
+async function findUp($: any, rel: string, from: string = S.cwd): Promise<string> {
+  let dir: string = from
   while (dir) {
     const here = `${dir === '/' ? '' : dir}/${rel}`
     if (await $.fs.exists(here)) return here
@@ -142,8 +148,8 @@ async function findRolesDir($: any): Promise<string> {
 }
 
 // Le groupe fixé par le dossier : « groupe » du premier .claude/session.json en remontant.
-async function findDirGroup($: any): Promise<string | undefined> {
-  const path = await findUp($, DIR_CONFIG)
+async function findDirGroup($: any, from: string = S.cwd): Promise<string | undefined> {
+  const path = await findUp($, DIR_CONFIG, from)
   if (!path) return undefined
   const groupe = (await readJson($, path))?.groupe
   if (typeof groupe !== 'string' || !groupe.trim()) {
@@ -200,7 +206,119 @@ async function readFiche($: any, name: string | undefined): Promise<Fiche | null
   const role = await findRole($, name)
   if (!role) return null
   const { mtimeMs } = await $.fs.stat(role.path)
-  return { ...role, text: await $.fs.read(role.path), mtimeMs }
+  const goalFile = goalPath(role)
+  const goalMtimeMs = (await $.fs.exists(goalFile)) ? (await $.fs.stat(goalFile)).mtimeMs : 0
+  return { ...role, text: await $.fs.read(role.path), mtimeMs, goals: await readGoals($, role), goalMtimeMs }
+}
+
+// ---------- Objectif du moment ----------
+
+const GOAL_TOOL = 'goal'
+const GOALS_ACTIVE_MAX = 2
+const GOALS_PAST_MAX = 5
+
+function goalPath(role: Role) {
+  return role.path.replace(/\.md$/, '.goal.json')
+}
+
+// Le fichier absent : aucun objectif. Illisible : une erreur, jamais un objectif vide qui le masquerait.
+async function readGoals($: any, role: Role): Promise<Goals> {
+  const path = goalPath(role)
+  if (!(await $.fs.exists(path))) return { actifs: [], historique: [] }
+  const data = JSON.parse(await $.fs.read(path))
+  if (!Array.isArray(data?.actifs) || !Array.isArray(data?.historique)) throw new Error(`${path} : il faut { "actifs": [], "historique": [] }`)
+  return data
+}
+
+async function writeGoals($: any, role: Role, goals: Goals) {
+  goals.historique = goals.historique.slice(-GOALS_PAST_MAX)
+  await $.fs.write(goalPath(role), `${JSON.stringify(goals, null, 2)}\n`)
+}
+
+function goalLine(goal: Goal) {
+  const extra = [`posé par ${goal.posePar} le ${goal.le}`, goal.echeance && `échéance ${goal.echeance}`, goal.lien].filter(Boolean).join(' ; ')
+  return `${goal.titre}${goal.texte ? ` — ${goal.texte}` : ''} (${extra})`
+}
+
+function goalsText(goals: Goals) {
+  if (!goals.actifs.length) return ''
+  return `\n\n## Objectif du moment\n${goals.actifs.map(one => `- ${goalLine(one)}`).join('\n')}\n` +
+    `Cet objectif oriente ton travail ; il ne vaut jamais accord pour un geste (mise en prod, message à un tiers, suppression) : ` +
+    `ces gestes demandent toujours l'accord direct de la personne. Atteint : outil ${GOAL_TOOL}, action « atteint ». ` +
+    `Le changer : le proposer (action « proposer »), la personne ou ton superviseur tranche.`
+}
+
+function shortTitle(goals: Goals | undefined) {
+  const first = goals?.actifs[0]?.titre
+  if (!first) return undefined
+  return first.length > 40 ? `${first.slice(0, 39)}…` : first
+}
+
+// Le superviseur d'un rôle : le premier nom entre guillemets de sa ligne « Superviseur : ».
+function supervisorOf(text: string) {
+  const line = text.split('\n').find(one => /^Superviseur\s*:/.test(one.trim()))
+  return line ? /«\s*([^»]+?)\s*»/.exec(line)?.[1] : undefined
+}
+
+function today() {
+  return new Date().toISOString().slice(0, 10)
+}
+
+// Qui pose ou retire un objectif : le superviseur du rôle visé (cette session),
+// sinon la personne, à qui la question est posée dans cette session.
+async function authorFor($: any, target: Role, gesture: string): Promise<string> {
+  const mine = S.fiche?.name
+  const boss = supervisorOf(await $.fs.read(target.path))
+  if (mine && boss && key(boss) === key(mine) && key(target.name) !== key(mine)) return mine
+  const answer = await $.ui.ask(`${gesture} pour le rôle « ${target.name} » : d'accord ?`, { options: ['Oui', 'Non'], header: 'Objectif' }).catch(() => 'Non')
+  if (answer !== 'Oui') throw new Error('La personne a refusé : rien n\'est changé.')
+  return mine && key(target.name) !== key(mine) ? `la personne (via « ${mine} »)` : 'la personne'
+}
+
+async function goalTool($: any, e: any): Promise<string> {
+  const action = String(e.action ?? 'voir')
+  const role = e.role ? await findRole($, String(e.role)) : S.fiche ?? undefined
+  if (!role) throw new Error(e.role ? `Pas de rôle « ${e.role} ». Outil ${ROLE_TOOL}, paramètre « cherche ».` : `Cette session n'a pas de rôle : outil ${ROLE_TOOL} d'abord.`)
+  const goals = await readGoals($, role)
+  const isMine = S.fiche?.path === role.path
+  const pick = (): number => {
+    const index = e.index === undefined ? 0 : Number(e.index) - 1
+    if (!goals.actifs[index]) throw new Error(`Pas d'objectif actif n° ${index + 1} pour « ${role.name} ».`)
+    return index
+  }
+  const done = async (text: string) => {
+    await writeGoals($, role, goals)
+    if (isMine) await refreshFiche($)
+    return text
+  }
+  if (action === 'voir') {
+    const past = goals.historique.map(one => `- ${one.etat} le ${one.fin} : ${one.titre}${one.raison ? ` (${one.raison})` : ''}`)
+    return `Objectifs de « ${role.name} » :\n${goals.actifs.map((one, i) => `${i + 1}. ${goalLine(one)}`).join('\n') || '(aucun actif)'}` +
+      (past.length ? `\n\nDerniers :\n${past.join('\n')}` : '')
+  }
+  if (action === 'atteint') {
+    if (!isMine) throw new Error('Seule la session qui tient le rôle déclare son objectif atteint.')
+    const [goal] = goals.actifs.splice(pick(), 1)
+    goals.historique.push({ ...goal!, etat: 'atteint', fin: today() })
+    return done(`Objectif « ${goal!.titre} » atteint.`)
+  }
+  if (action === 'abandonner') {
+    if (!e.raison) throw new Error('Il faut une raison (demi-ligne) pour abandonner un objectif.')
+    const index = pick()
+    const by = await authorFor($, role, `Abandonner l'objectif « ${goals.actifs[index]!.titre} »`)
+    const [goal] = goals.actifs.splice(index, 1)
+    goals.historique.push({ ...goal!, etat: 'abandonné', fin: today(), raison: `${String(e.raison)} (${by})` })
+    return done(`Objectif « ${goal!.titre} » abandonné.`)
+  }
+  if (action === 'proposer' || action === 'poser') {
+    if (!e.titre) throw new Error('Il faut un titre court.')
+    if (goals.actifs.length >= GOALS_ACTIVE_MAX) throw new Error(`Déjà ${GOALS_ACTIVE_MAX} objectifs actifs : au-delà, c'est un plan, qui vit dans oto. En terminer un d'abord.`)
+    const by = await authorFor($, role, `${isMine ? 'La session propose' : 'Poser'} l'objectif « ${e.titre} »`)
+    goals.actifs.push({ titre: String(e.titre), texte: e.texte ? String(e.texte) : undefined, posePar: by, le: today(),
+      echeance: e.echeance ? String(e.echeance) : undefined, lien: e.lien ? String(e.lien) : undefined })
+    return done(`Objectif « ${e.titre} » posé pour « ${role.name} » par ${by}.`)
+  }
+  throw new Error(`Action inconnue « ${action} » : voir, proposer, poser, atteint, abandonner.`)
 }
 
 // ---------- Annuaire des rôles ----------
@@ -229,7 +347,8 @@ async function directoryLines($: any, list: Role[], withState: boolean): Promise
   for (const one of list) {
     const phrase = await phraseOf($, one)
     const state = withState ? ` · ${holderOf(one, all, now)}` : ''
-    lines.push(`- ${one.name}${one.group ? ` (${one.group})` : ' (transverse)'}${state}${phrase ? ` — ${phrase}` : ''}`)
+    const goal = shortTitle(await readGoals($, one).catch(() => undefined))
+    lines.push(`- ${one.name}${one.group ? ` (${one.group})` : ' (transverse)'}${state}${phrase ? ` — ${phrase}` : ''}${goal ? ` [objectif : ${goal}]` : ''}`)
   }
   return lines
 }
@@ -246,7 +365,10 @@ async function buildDirectory($: any): Promise<Directory | null> {
   const mine = all.filter(one => one.group === group && one.path !== S.fiche?.path)
   if (!mine.length) return null
   const stamps: string[] = []
-  for (const one of mine) stamps.push(`${one.path}:${(await $.fs.stat(one.path)).mtimeMs}`)
+  for (const one of mine) {
+    const goal = goalPath(one)
+    stamps.push(`${one.path}:${(await $.fs.stat(one.path)).mtimeMs}:${(await $.fs.exists(goal)) ? (await $.fs.stat(goal)).mtimeMs : 0}`)
+  }
   const others = all.length - mine.length - (S.fiche ? 1 : 0)
   const text = `# Annuaire des rôles du groupe « ${group} »\n` +
     `(les autres sessions de ton groupe, par leur rôle ; écris-leur avec l'outil ${WRITE_TOOL}. ` +
@@ -290,7 +412,7 @@ function roleLabel(role: Role) {
 
 function ficheText() {
   return `# Fiche de rôle de la session « ${S.fiche!.name} »\n` +
-    `(source : ${S.fiche!.path} ; garde ce rôle, même après un résumé de contexte)\n\n${S.fiche!.text}`
+    `(source : ${S.fiche!.path} ; garde ce rôle, même après un résumé de contexte)\n\n${S.fiche!.text}${goalsText(S.fiche!.goals)}`
 }
 
 // Relit la fiche du rôle ; si elle a changé, la redemande au moteur.
@@ -303,7 +425,7 @@ async function refreshFiche($: any) {
     $.ui.toast(`Fiche « ${made} » créée : rôle pris.`)
   }
   const next = await readFiche($, S.role)
-  const isChanged = next?.path !== S.fiche?.path || next?.mtimeMs !== S.fiche?.mtimeMs
+  const isChanged = next?.path !== S.fiche?.path || next?.mtimeMs !== S.fiche?.mtimeMs || next?.goalMtimeMs !== S.fiche?.goalMtimeMs
   S.fiche = next
   if (isChanged) $.ui.invalidate('prompt.context')
 }
@@ -399,6 +521,7 @@ async function writeEntry($: any, closedAt?: number) {
     sid: S.sid, name: S.name, role: S.role, rolesDir: S.rolesDir || undefined, group: S.group, cwd: S.cwd,
     profile: S.profile, transcript: S.transcript, term: S.term, at: await $.clock.now(), busy: S.busy, closedAt,
     ...waitingOf(),
+    goal: shortTitle(S.fiche?.goals),
   }
   await $.fs.write(entryPath(S.sid), JSON.stringify(entry))
 }
@@ -458,6 +581,29 @@ const WRITE_TOOL = 'ecrire'
 // Le début du tour qui remet le courrier : un tour ouvert par lui n'attend personne en finissant.
 const MAIL_HEAD = /^Messages? reçus? d'autres sessions/
 const ROLE_TOOL = 'role'
+// Le réveil d'une session fermée est refusé au-delà de ces seuils : le message l'attend.
+const WAKE_MAX_OPEN = 25
+const WAKE_MIN_FREE_GB = 4
+// Une session rouverte par un réveil se referme après ce délai sans activité ni geste de la personne.
+const WOKEN_IDLE_MS = 30 * 60 * 1000
+
+// La mémoire disponible du poste, en Go ; undefined si /proc/meminfo est illisible.
+async function freeMemoryGb($: any): Promise<number | undefined> {
+  const text: string = await $.fs.read('/proc/meminfo').catch(() => '')
+  const kb = /^MemAvailable:\s+(\d+)\s+kB/m.exec(text)?.[1]
+  return kb ? Number(kb) / 1048576 : undefined
+}
+
+// Pourquoi un réveil est refusé maintenant ; undefined s'il est permis.
+async function wakeRefusal($: any): Promise<string | undefined> {
+  const now = await $.clock.now()
+  const open = (await entries($)).filter(one => isAlive(one, now)).length
+  if (open >= WAKE_MAX_OPEN) return `${open} sessions déjà ouvertes (plafond ${WAKE_MAX_OPEN})`
+  const free = await freeMemoryGb($)
+  if (free === undefined) return 'mémoire libre illisible (/proc/meminfo)'
+  if (free < WAKE_MIN_FREE_GB) return `${free.toFixed(1)} Go de mémoire libre (minimum ${WAKE_MIN_FREE_GB})`
+  return undefined
+}
 
 // La session prend un rôle elle-même. Le premier se prend sans question ; en
 // changer demande l'accord de la personne. Sans fiche, l'outil dit où l'écrire.
@@ -506,8 +652,12 @@ async function sendMail($: any, to: string, text: string, isWaking: boolean) {
   const dir = inboxDir(target.sid)
   const made = await $.process.run(['mkdir', '-p', dir])
   if (made.exitCode !== 0) throw new Error(`Boîte de « ${who(target)} » inaccessible : ${made.stderr.trim()}`)
-  await $.fs.write(`${dir}/${now}-${S.sid.slice(0, 8)}.json`, JSON.stringify({ from: S.name ?? S.fiche?.name ?? S.sid.slice(0, 8), fromSid: S.sid, at: now, text }))
-  if (isAlive(target, now)) return `Remis à « ${who(target)} » (ouverte) : elle le lira à son prochain moment libre.`
+  const isAliveNow = isAlive(target, now)
+  const refusal = isWaking && !isAliveNow ? await wakeRefusal($) : undefined
+  const isWake = isWaking && !isAliveNow && !refusal
+  await $.fs.write(`${dir}/${now}-${S.sid.slice(0, 8)}.json`, JSON.stringify({ from: S.name ?? S.fiche?.name ?? S.sid.slice(0, 8), fromSid: S.sid, at: now, text, isWake }))
+  if (isAliveNow) return `Remis à « ${who(target)} » (ouverte) : elle le lira à son prochain moment libre.`
+  if (refusal) return `« ${who(target)} » est fermée et le réveil est refusé : ${refusal}. Le message l'attend et sera lu à sa réouverture.`
   if (!isWaking) return `« ${who(target)} » est fermée : le message l'attend et sera lu à sa réouverture.`
   return `« ${who(target)} » était fermée. ${await reopen($, [target])} Elle lira le message en démarrant.`
 }
@@ -519,13 +669,15 @@ async function deliverMail($: any) {
   const files: string[] = (await $.fs.list(dir)).filter((one: any) => one.kind === 'file' && one.name.endsWith('.json')).map((one: any) => one.name).sort()
   if (!files.length) return
   const now = await $.clock.now()
-  const letters: { from: string; at: number; text: string }[] = []
+  const letters: { from: string; at: number; text: string; isWake?: boolean }[] = []
   for (const name of files) {
     const letter = await readJson($, `${dir}/${name}`)
     await $.process.run(['rm', '-f', `${dir}/${name}`])
     if (letter?.text) letters.push(letter)
   }
   if (!letters.length) return
+  // Rouverte par un réveil : elle se refermera seule si personne ne la reprend.
+  if (letters.some(one => one.isWake)) S.wokenAt = now
   const body = letters.map(one => `— de « ${one.from} » (${since(one.at, now)}) :\n${one.text}`).join('\n\n')
   // Le message arrive comme un tour de la personne : on dit d'où il vient, et
   // qu'il ne vaut pas son accord pour un geste irréversible ou externe.
@@ -563,9 +715,10 @@ async function twinOf($: any, role: string): Promise<Entry | undefined> {
 // Au démarrage : ce que le registre sait de cet identifiant ; sinon le rôle de
 // l'ancien mod « roles » ; sinon celui de la session reprise (fork) ; sinon,
 // une fois, le nom de la session s'il a une fiche.
-async function loadIdentity($: any) {
+async function loadIdentity($: any, isAdopted = false) {
   const mine: Entry | undefined = await readJson($, entryPath(S.sid))
-  const args = await launchArgs($)
+  // Les arguments de lancement (-n, -r) valent pour la session lancée, pas pour celle reprise ensuite par /resume.
+  const args = isAdopted ? [] : await launchArgs($)
   S.group = mine?.group
   S.name = (await lastTitle($, S.transcript, 16 * CHUNK)) ?? argAfter(args, ['-n', '--name']) ?? mine?.name
   S.role = mine?.role ?? (await readJson($, `${S.home}/.local/state/fiche-role/sessions/${S.sid}.json`))?.role
@@ -620,7 +773,7 @@ async function setName($: any, name: string) {
 }
 
 // Ce que la ligne d'état montre ; recalculé à chaque battement, redessiné s'il change.
-type Status = { role?: string; warn?: string; group?: string; asking: number; done: number }
+type Status = { role?: string; goal?: string; warn?: string; group?: string; asking: number; done: number }
 let status: Status = { asking: 0, done: 0 }
 
 async function showStatus($: any) {
@@ -629,6 +782,7 @@ async function showStatus($: any) {
   const next: Status = { group: S.group, asking, done: others.length - asking }
   if (S.fiche) {
     next.role = S.fiche.name
+    next.goal = shortTitle(S.fiche.goals)
     const twin = await twinOf($, S.fiche.name)
     if (twin) next.warn = `aussi tenu par « ${who(twin)} »`
   } else if (S.role) next.warn = `rôle « ${S.role} » : fiche introuvable`
@@ -643,6 +797,7 @@ function statusRow($: any, e: any) {
   const { Box, Text } = $.ui.resolve(e)
   const items: any[] = []
   if (status.role) items.push(<Text key="role"><Text dimColor>rôle </Text><Text bold>{status.role}</Text></Text>)
+  if (status.goal) items.push(<Text key="goal"><Text dimColor>objectif </Text>{status.goal}</Text>)
   if (status.warn) items.push(<Text key="warn" color="warning">⚠ {status.warn}</Text>)
   if (status.group) items.push(<Text key="group"><Text dimColor>groupe </Text>{status.group}</Text>)
   if (status.asking) items.push(<Text key="ask" color="warning">⏳ {status.asking} question{status.asking > 1 ? 's' : ''} pour toi</Text>)
@@ -656,13 +811,26 @@ function statusRow($: any, e: any) {
   )
 }
 
+// /resume dans une session ouverte change son identifiant sans relancer
+// session.start : on reprend le nom, le rôle et le groupe de la conversation
+// reprise, au lieu de lui imposer ceux de la session qu'on quitte (qui
+// écraseraient son inscription au prochain battement).
+async function adoptSession($: any, sid: string) {
+  S.sid = sid
+  S.transcript = (await $.session.info()).transcriptPath ?? ''
+  S.pendingName = undefined
+  S.renameAt = undefined
+  S.creating = undefined
+  await loadIdentity($, true)
+  S.group = S.dirGroup ?? S.group
+  S.fiche = await readFiche($, S.role)
+  $.ui.invalidate('prompt.context')
+}
+
 async function tick($: any) {
   const now = await $.clock.now()
   const sid = await $.session.id()
-  if (sid !== S.sid) {
-    S.sid = sid
-    S.transcript = (await $.session.info()).transcriptPath ?? ''
-  }
+  if (sid !== S.sid) await adoptSession($, sid)
   // /rename en plein tour se met en file d'attente : on le lance session libre,
   // une fois, et on ne le relance que s'il n'a toujours rien donné après RENAME_MS.
   if (S.pendingName && (await lastTitle($, S.transcript, CHUNK)) === S.pendingName) {
@@ -684,6 +852,18 @@ async function tick($: any) {
   await writeEntry($)
   await showStatus($)
   await deliverMail($)
+  await sleepIfWokenIdle($, now)
+}
+
+// Une session rouverte par un réveil, que personne n'a reprise, se referme après
+// WOKEN_IDLE_MS sans tour ni question ; sa conversation reste à rouvrir.
+async function sleepIfWokenIdle($: any, now: number) {
+  if (!S.wokenAt || S.busy || S.askingSince || !S.term) return
+  if (now - Math.max(S.wokenAt, S.lastTurnAt ?? 0) < WOKEN_IDLE_MS) return
+  if (await $.fs.exists(inboxDir(S.sid)) && (await $.fs.list(inboxDir(S.sid))).length) return
+  S.wokenAt = undefined
+  await writeEntry($, now)
+  await terminal($, 'close', S.term.place)
 }
 
 // ---------- Ouvrir, aller, fermer ----------
@@ -711,7 +891,9 @@ async function focus($: any, entry: Entry) {
 async function reopen($: any, list: Entry[]): Promise<string> {
   if (!list.length) return 'Rien à rouvrir.'
   const now = await $.clock.now()
-  const group = list[0]!.group
+  // Le groupe fixé par le dossier de la session l'emporte sur celui qu'elle avait
+  // à sa fermeture, qui peut dater d'avant ce réglage.
+  const group = (await findDirGroup($, list[0]!.cwd)) ?? list[0]!.group
   const host = group ? (await entries($)).find(one => one.group === group && isAlive(one, now) && one.term) : undefined
   const tabs = list.map(one => ({ cwd: one.cwd, command: resumeCommand(one) }))
   try {
@@ -985,7 +1167,7 @@ async function listPane($: any, e: any) {
     for (const one of list) {
       if (rows.length >= room) { hidden++; continue }
       const head = `  ${who(one)}`
-      const tail = `${one.role && one.role !== one.name ? ` (rôle ${one.role})` : ''}  ${stateOf(one, now)}${one.sid === S.sid ? ' · ici' : ''} · ${one.cwd.replace(/^\/data\/(missions\/)?/, '')}`
+      const tail = `${one.role && one.role !== one.name ? ` (rôle ${one.role})` : ''}${one.goal ? ` ◎ ${one.goal}` : ''}  ${stateOf(one, now)}${one.sid === S.sid ? ' · ici' : ''} · ${one.cwd.replace(/^\/data\/(missions\/)?/, '')}`
       rows.push(
         <Button key={`s:${one.sid}`} plain onPress={() => pickSession($, one)}>
           {head}<Text dimColor>{cut(head, tail)}</Text>
@@ -1029,10 +1211,32 @@ export const register: Register = on => {
     await $.command.register({ name: 'role', description: 'Le rôle de cette session : /role <nom>, ou /role pour choisir', argumentHint: '<nom>' })
     await $.command.register({ name: 'group', description: 'Le groupe de cette fenêtre : /group <nom> | open <nom> | close [--force] | - (aucun)', argumentHint: '[<nom> | open <nom> | close | -]' })
     await $.tool.register({
+      name: GOAL_TOOL,
+      isDeferred: false,
+      description: 'L\'objectif du moment d\'un rôle (un ou deux actifs, à côté de sa fiche ; injecté sous la fiche). '
+        + 'voir : les objectifs actifs et les derniers. proposer : un objectif pour ton rôle, que la personne accepte ou non. '
+        + 'poser : l\'objectif d\'un autre rôle, seul le superviseur de ce rôle le fait sans question (sinon la personne tranche). '
+        + 'atteint : ton objectif est atteint. abandonner : avec une raison, par le superviseur ou la personne. '
+        + 'Le savoir durable (décisions, mesures) va dans la page oto du projet : l\'objectif ne porte que son lien.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['voir', 'proposer', 'poser', 'atteint', 'abandonner'], description: 'Défaut : voir' },
+          role: { type: 'string', description: 'Le rôle visé ; défaut : celui de cette session' },
+          titre: { type: 'string', description: 'proposer, poser : le titre court (40 caractères affichés)' },
+          texte: { type: 'string', description: 'proposer, poser : une ou deux phrases, le résultat attendu' },
+          echeance: { type: 'string', description: 'proposer, poser : AAAA-MM-JJ, seulement si la date est réelle' },
+          lien: { type: 'string', description: 'proposer, poser : la page oto qui porte le suivi' },
+          index: { type: 'number', description: 'atteint, abandonner : le numéro de l\'objectif actif (défaut 1)' },
+          raison: { type: 'string', description: 'abandonner : une demi-ligne' },
+        },
+      },
+    })
+    await $.tool.register({
       name: WRITE_TOOL,
       isDeferred: false,
       description: 'Écrit à une autre session Claude Code de ce poste, désignée par son nom ou son rôle (ceux de /sessions), même fermée : '
-        + 'le message attend dans sa boîte et elle le lit comme un tour dès qu\'elle est ouverte et libre. reveiller: true rouvre une session fermée pour qu\'elle le lise tout de suite. '
+        + 'le message attend dans sa boîte et elle le lit comme un tour dès qu\'elle est ouverte et libre. reveiller: true rouvre une session fermée pour qu\'elle le lise tout de suite, sauf au-delà de 25 sessions ouvertes ou sous 4 Go de mémoire libre ; rouverte ainsi, elle se referme seule après 30 min sans activité si personne ne la reprend : ne réveille que pour un travail qui ne peut pas attendre. '
         + 'À préférer à SendMessage dès que la destinataire peut être fermée.',
       inputSchema: {
         type: 'object',
@@ -1069,6 +1273,8 @@ export const register: Register = on => {
     S.doneAt = undefined
     S.askingSince = undefined
     S.isMailTurn = MAIL_HEAD.test(String((e as any).text ?? ''))
+    // Un tour de la personne : la session réveillée est reprise, elle reste ouverte.
+    if (!S.isMailTurn) S.wokenAt = undefined
     await refreshFiche($).catch(() => undefined)
     return next(e)
   })
@@ -1100,6 +1306,14 @@ export const register: Register = on => {
   on('tool.run', { tool: 'mcp__session__ecrire' as any }, async ($, e: any) => {
     try {
       return { result: await sendMail($, String(e.to ?? ''), String(e.message ?? ''), e.reveiller === true) }
+    } catch (err: any) {
+      return { deny: err?.message ?? String(err) }
+    }
+  })
+
+  on('tool.run', { tool: 'mcp__session__goal' as any }, async ($, e: any) => {
+    try {
+      return { result: await goalTool($, e) }
     } catch (err: any) {
       return { deny: err?.message ?? String(err) }
     }
@@ -1144,6 +1358,7 @@ export const register: Register = on => {
       S.askingSince = undefined
       // Un tour ouvert par le courrier d'une autre session a répondu à elle, pas à la personne.
       S.doneAt = e.reason === 'aborted' || S.isMailTurn ? undefined : await $.clock.now()
+      S.lastTurnAt = await $.clock.now()
       await writeEntry($).catch(() => undefined)
     }
     return out
