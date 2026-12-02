@@ -34,6 +34,18 @@ The card is sent to the model as an instruction file: present at start, on `--re
 
 Windows, tabs and focus go through an adapter in [`terminals/`](terminals/). The one shipped is for [kitty](https://sw.kovidgoyal.net/kitty/), which needs remote control enabled (`allow_remote_control`, `listen_on`). `SESSION_TERMINAL` selects another adapter.
 
+## After a reboot
+
+`bin/restore` reopens the sessions that were open when the machine shut down, one window per group, tabs in their order (`--dry-run` lists them). A session lost earlier, by a crash, is left alone. To run it at login, put this in `~/.config/autostart/claude-sessions-restore.desktop`:
+
+```
+[Desktop Entry]
+Type=Application
+Name=Claude Code sessions
+Exec=/path/to/claude-mod-session/bin/restore
+X-GNOME-Autostart-Delay=20
+```
+
 ## State
 
 Everything is kept under `~/.local/state/claude-pool/`: one entry per session, one per window, and the mailboxes.

@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Rouvre, après un redémarrage, les sessions Claude Code ouvertes à l'arrêt.
+
+À l'extinction de la machine, le mod « session » laisse les sessions ouvertes
+sans date de fermeture (« perdues »). Ce script retient celles qui l'étaient au
+moment de l'arrêt : battement antérieur au démarrage de la machine, et à moins
+de WINDOW_S du dernier battement d'avant l'arrêt (une session perdue plus tôt,
+par un plantage, n'est pas reprise). Il les rouvre par groupe, une fenêtre par
+groupe, les onglets dans leur ordre, par l'adaptateur de terminal du mod.
+
+  restore            rouvre
+  restore --dry-run  liste seulement
+
+Lancé à l'ouverture de la session de bureau (fichier autostart, voir README).
+"""
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+BASE = Path.home() / ".local/state/claude-pool"
+WINDOW_S = 10 * 60
+DIR_CONFIG = ".claude/session.json"
+HERE = Path(__file__).resolve().parent
+
+
+def boot_time():
+    for line in Path("/proc/stat").read_text().splitlines():
+        if line.startswith("btime "):
+            return int(line.split()[1])
+    raise RuntimeError("/proc/stat sans btime")
+
+
+def dir_group(cwd):
+    """Le groupe fixé par le dossier (premier .claude/session.json en remontant)."""
+    path = Path(cwd)
+    for folder in [path, *path.parents]:
+        config = folder / DIR_CONFIG
+        if config.is_file():
+            groupe = json.loads(config.read_text()).get("groupe")
+            if not isinstance(groupe, str) or not groupe.strip():
+                raise RuntimeError(f'{config} : il faut {{ "groupe": "<nom>" }}')
+            return groupe.strip()
+    return None
+
+
+def lost_at_shutdown():
+    boot_ms = boot_time() * 1000
+    lost = []
+    for file in (BASE / "sessions").glob("*.json"):
+        entry = json.loads(file.read_text())
+        if entry.get("closedAt") or entry.get("at", 0) >= boot_ms:
+            continue
+        if not entry.get("transcript") or not Path(entry["transcript"]).is_file():
+            continue
+        lost.append(entry)
+    if not lost:
+        return []
+    shutdown_ms = max(one["at"] for one in lost)
+    return [one for one in lost if one["at"] >= shutdown_ms - WINDOW_S * 1000]
+
+
+def by_group(entries):
+    groups = {}
+    for one in entries:
+        group = dir_group(one["cwd"]) or one.get("group")
+        groups.setdefault(group, []).append(one)
+    for list_ in groups.values():
+        list_.sort(key=lambda one: (one.get("term") or {}).get("order", 99))
+    return groups
+
+
+def adapter():
+    chosen = os.environ.get("SESSION_TERMINAL")
+    if chosen == "":
+        raise RuntimeError("SESSION_TERMINAL vide : pas de terminal pour rouvrir")
+    return chosen or str(HERE.parent / "terminals/kitty")
+
+
+def who(entry):
+    return entry.get("name") or entry.get("role") or entry["sid"][:8]
+
+
+def main():
+    is_dry = "--dry-run" in sys.argv[1:]
+    groups = by_group(lost_at_shutdown())
+    if not groups:
+        print("Aucune session ouverte à l'arrêt.")
+        return
+    for group, list_ in sorted(groups.items(), key=lambda item: item[0] or "~"):
+        print(f"{group or 'sans groupe'} : {', '.join(who(one) for one in list_)}")
+        if is_dry:
+            continue
+        request = {
+            "near": None,
+            "title": group,
+            "tabs": [{"cwd": one["cwd"], "command": f"claude --resume {shlex.quote(one['sid'])}"} for one in list_],
+        }
+        out = subprocess.run([adapter(), "open"], input=json.dumps(request), text=True, capture_output=True, timeout=60)
+        if out.returncode != 0:
+            raise RuntimeError(f"ouverture de « {group} » refusée : {out.stderr.strip()}")
+        time.sleep(2)
+
+
+if __name__ == "__main__":
+    main()
