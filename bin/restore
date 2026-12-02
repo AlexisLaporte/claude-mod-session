@@ -10,6 +10,7 @@ groupe, les onglets dans leur ordre, par l'adaptateur de terminal du mod.
 
   restore            rouvre
   restore --dry-run  liste seulement
+  restore --force    refait la reprise de ce démarrage
 
 Lancé à l'ouverture de la session de bureau (fichier autostart, voir README).
 """
@@ -47,6 +48,18 @@ def dir_group(cwd):
     return None
 
 
+def is_archived(entry):
+    """Le rôle (ou, sans rôle, le nom) a sa fiche dans un dossier « _archives »."""
+    name = entry.get("role") or entry.get("name")
+    if not name:
+        return False
+    for folder in [Path(entry["cwd"]), *Path(entry["cwd"]).parents]:
+        roles = folder / ".claude/roles"
+        if roles.is_dir():
+            return any(roles.glob(f"_archives/{name}.md")) or any(roles.glob(f"*/_archives/{name}.md"))
+    return False
+
+
 def lost_at_shutdown():
     boot_ms = boot_time() * 1000
     lost = []
@@ -60,7 +73,7 @@ def lost_at_shutdown():
     if not lost:
         return []
     shutdown_ms = max(one["at"] for one in lost)
-    return [one for one in lost if one["at"] >= shutdown_ms - WINDOW_S * 1000]
+    return [one for one in lost if one["at"] >= shutdown_ms - WINDOW_S * 1000 and not is_archived(one)]
 
 
 def by_group(entries):
@@ -86,6 +99,11 @@ def who(entry):
 
 def main():
     is_dry = "--dry-run" in sys.argv[1:]
+    # Une seule reprise par démarrage : relancée, elle prendrait des sessions perdues plus tôt.
+    marker = BASE / f"restored-{boot_time()}"
+    if marker.exists() and "--force" not in sys.argv[1:]:
+        print(f"Reprise déjà faite pour ce démarrage ({marker}) ; --force pour la refaire.")
+        return
     groups = by_group(lost_at_shutdown())
     if not groups:
         print("Aucune session ouverte à l'arrêt.")
@@ -103,6 +121,8 @@ def main():
         if out.returncode != 0:
             raise RuntimeError(f"ouverture de « {group} » refusée : {out.stderr.strip()}")
         time.sleep(2)
+    if not is_dry:
+        marker.touch()
 
 
 if __name__ == "__main__":

@@ -397,7 +397,73 @@ async function searchRoles($: any, wanted: string): Promise<string> {
     return words.every(word => own.some(one => one.startsWith(word)))
   }
   const found = term === '*' || !words.length ? lines : lines.filter(matches)
-  return found.length ? `${found.length} rôle(s) :\n${found.join('\n')}` : `Aucun rôle ne contient « ${wanted} ». « * » pour tous.`
+  const archived = (await archivedRoles($)).filter(one => term === '*' || !words.length || matches(`${one.name} ${one.group}`))
+  const tail = archived.length ? `\n\nArchivés (ne s'ouvrent plus, ne reçoivent rien) : ${archived.map(one => one.name).join(', ')}.` : ''
+  return (found.length ? `${found.length} rôle(s) :\n${found.join('\n')}` : `Aucun rôle actif ne contient « ${wanted} ». « * » pour tous.`) + tail
+}
+
+// ---------- Rôles archivés ----------
+// Une fiche archivée vit dans un dossier « _archives », à la racine des fiches
+// ou dans celui de son groupe : hors des rôles, de l'annuaire et de la recherche,
+// et sa session ne s'ouvre plus, ne se réveille plus, ne reçoit plus de messages.
+
+const ARCHIVE_DIR = '_archives'
+
+async function archivedRoles($: any): Promise<Role[]> {
+  if (!S.rolesDir || !(await $.fs.exists(S.rolesDir))) return []
+  const found: Role[] = []
+  const scan = async (dir: string, group: string) => {
+    const archive = `${dir}/${ARCHIVE_DIR}`
+    if (!(await $.fs.exists(archive))) return
+    for (const one of await $.fs.list(archive)) {
+      if (isFiche(one)) found.push({ name: one.name.slice(0, -3).normalize('NFC'), group, path: `${archive}/${one.name}` })
+    }
+  }
+  await scan(S.rolesDir, '')
+  for (const one of await $.fs.list(S.rolesDir)) {
+    if (one.kind === 'dir' && !one.name.startsWith('_') && !one.name.startsWith('.')) await scan(`${S.rolesDir}/${one.name}`, one.name.normalize('NFC'))
+  }
+  return found
+}
+
+async function archivedNamed($: any, name: string | undefined): Promise<Role | undefined> {
+  if (!name) return undefined
+  return (await archivedRoles($)).find(one => key(one.name) === key(name))
+}
+
+// Une session dont le rôle (ou, sans rôle, le nom) est archivé.
+async function archivedOf($: any, entry: Entry): Promise<Role | undefined> {
+  return archivedNamed($, entry.role ?? entry.name)
+}
+
+async function move($: any, from: string, to: string) {
+  const out = await $.process.run(['mv', '-n', from, to])
+  if (out.exitCode !== 0) throw new Error(`Déplacement refusé (${from}) : ${out.stderr.trim()}`)
+}
+
+// Archive ou désarchive une fiche, et son objectif avec elle ; la personne tranche.
+async function archiveRole($: any, name: string, isArchiving: boolean): Promise<string> {
+  const role = isArchiving ? await findRole($, name) : await archivedNamed($, name)
+  if (!role) throw new Error(isArchiving ? `Pas de rôle « ${name} » à archiver.` : `Pas de rôle archivé « ${name} ».`)
+  const question = isArchiving
+    ? `Archiver le rôle « ${role.name} » ? Sa session ne s'ouvrira plus, ne se réveillera plus et ne recevra plus de messages ; il sort de l'annuaire et de la recherche. Sa fiche est gardée.`
+    : `Désarchiver le rôle « ${role.name} » ?`
+  const answer = await $.ui.ask(question, { options: ['Oui', 'Non'], header: 'Archive' }).catch(() => 'Non')
+  if (answer !== 'Oui') throw new Error('La personne a refusé : rien n\'est changé.')
+  const home = role.group ? `${S.rolesDir}/${role.group}` : S.rolesDir
+  const target = isArchiving ? `${home}/${ARCHIVE_DIR}` : home
+  const made = await $.process.run(['mkdir', '-p', target])
+  if (made.exitCode !== 0) throw new Error(`Dossier ${target} : ${made.stderr.trim()}`)
+  const fileName = role.path.split('/').at(-1)!
+  if (await $.fs.exists(`${target}/${fileName}`)) throw new Error(`${target}/${fileName} existe déjà : rien n'est déplacé.`)
+  await move($, role.path, `${target}/${fileName}`)
+  const goal = goalPath(role)
+  if (await $.fs.exists(goal)) await move($, goal, `${target}/${goal.split('/').at(-1)}`)
+  if (!isArchiving) return `Rôle « ${role.name} » désarchivé : sa fiche est revenue dans ${target}.`
+  const now = await $.clock.now()
+  const alive = (await entries($)).filter(one => isAlive(one, now) && key(one.role ?? one.name ?? '') === key(role.name))
+  return `Rôle « ${role.name} » archivé (${target}/${fileName}).` +
+    (alive.length ? ` Sa session est encore ouverte : elle garde sa fiche jusqu'à sa fermeture, et ne se rouvrira plus ensuite.` : '')
 }
 
 async function readRole($: any, name: string): Promise<string> {
@@ -475,6 +541,7 @@ async function chooseRole($: any, asked: string): Promise<string> {
   const name = asked.trim()
   if (!name) return ''
   const role = (await findRole($, name))?.name
+  if (!role && (await archivedNamed($, name))) return `Le rôle « ${name} » est archivé : rien n'est changé.`
   if (role) {
     const twin = await twinOf($, role)
     await setRole($, role)
@@ -614,6 +681,7 @@ async function takeRole($: any, asked: string): Promise<string> {
     return `${S.fiche ? `Rôle en place : ${roleLabel(S.fiche)}.` : 'Pas de rôle.'}\n\n${await rolesText($)}`
   }
   const role = await findRole($, name)
+  if (!role && (await archivedNamed($, name))) throw new Error(`Le rôle « ${name} » est archivé : le désarchiver d'abord (paramètre « desarchiver »).`)
   if (!role) {
     const root = S.rolesDir || `${await $.session.root()}/.claude/roles`
     const group = focusGroup(all) ?? S.dirGroup ?? S.group
@@ -647,7 +715,11 @@ async function findTarget($: any, to: string): Promise<Entry> {
 
 async function sendMail($: any, to: string, text: string, isWaking: boolean) {
   if (!text.trim()) throw new Error('Message vide.')
+  const archivedAsked = await archivedNamed($, to.trim().replace(/^@/, ''))
+  if (archivedAsked) throw new Error(`Le rôle « ${archivedAsked.name} » est archivé : message refusé, il ne sera pas lu. Le désarchiver : outil ${ROLE_TOOL}, paramètre « desarchiver ».`)
   const target = await findTarget($, to)
+  const archivedTarget = await archivedOf($, target)
+  if (archivedTarget) throw new Error(`« ${who(target)} » tient le rôle archivé « ${archivedTarget.name} » : message refusé, il ne sera pas lu.`)
   const now = await $.clock.now()
   const dir = inboxDir(target.sid)
   const made = await $.process.run(['mkdir', '-p', dir])
@@ -888,8 +960,16 @@ async function focus($: any, entry: Entry) {
 
 // Rouvre des sessions fermées : en onglets dans la fenêtre vivante de leur
 // groupe s'il y en a une, sinon dans une nouvelle fenêtre.
-async function reopen($: any, list: Entry[]): Promise<string> {
-  if (!list.length) return 'Rien à rouvrir.'
+async function reopen($: any, asked: Entry[]): Promise<string> {
+  const list: Entry[] = []
+  const refused: string[] = []
+  for (const one of asked) ((await archivedOf($, one)) ? refused.push(who(one)) : list.push(one))
+  const note = refused.length ? ` Non rouvertes, rôle archivé : ${refused.join(', ')}.` : ''
+  if (!list.length) return refused.length ? `Rien à rouvrir.${note}` : 'Rien à rouvrir.'
+  return (await reopenTabs($, list)) + note
+}
+
+async function reopenTabs($: any, list: Entry[]): Promise<string> {
   const now = await $.clock.now()
   // Le groupe fixé par le dossier de la session l'emporte sur celui qu'elle avait
   // à sa fermeture, qui peut dater d'avant ce réglage.
@@ -1261,6 +1341,8 @@ export const register: Register = on => {
           nom: { type: 'string', description: 'Nom du rôle à prendre (ex. « ol cto ») ; vide pour voir le rôle en place et les fiches' },
           cherche: { type: 'string', description: 'Au lieu de prendre un rôle : les rôles de tous les groupes dont le nom, le groupe ou la phrase contient ce texte (« * » : tous), avec leur état (ouverte, fermée, personne)' },
           lire: { type: 'string', description: 'Au lieu de prendre un rôle : le texte entier de la fiche de ce rôle' },
+          archiver: { type: 'string', description: 'Au lieu de prendre un rôle : archive ce rôle (la personne confirme) ; sa session ne s\'ouvre plus, ne se réveille plus, ne reçoit plus de messages ; sa fiche est gardée' },
+          desarchiver: { type: 'string', description: 'Au lieu de prendre un rôle : remet ce rôle archivé en service (la personne confirme)' },
         },
       },
     })
@@ -1323,6 +1405,8 @@ export const register: Register = on => {
     try {
       if (e.cherche !== undefined) return { result: await searchRoles($, String(e.cherche)) }
       if (e.lire !== undefined) return { result: await readRole($, String(e.lire)) }
+      if (e.archiver !== undefined) return { result: await archiveRole($, String(e.archiver), true) }
+      if (e.desarchiver !== undefined) return { result: await archiveRole($, String(e.desarchiver), false) }
       return { result: await takeRole($, String(e.nom ?? '')) }
     } catch (err: any) {
       return { deny: err?.message ?? String(err) }

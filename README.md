@@ -20,6 +20,8 @@ The interface text is in French.
 
 A role card is a short Markdown file that tells a session who it is, what it owns and what it leaves to others. Cards live in `.claude/roles/`, looked up from the session's directory upwards (the nearest folder wins): `<role>.md` at its root for a cross-group card, `<group>/<role>.md` for a card of one group. Files and folders starting with `_` are not roles. Role names stay unique across groups: `/role <name>` takes a card of any group.
 
+A role is archived by moving its card into an `_archives` folder, at the root of the cards or in its group's folder (the `role` tool does it with `archiver`, `desarchiver` brings it back, the person confirms each). An archived role leaves the directory and the search; its session no longer reopens, wakes up or receives messages; `bin/restore` skips it.
+
 A folder can set the group of the sessions started in it with `.claude/session.json`, looked up upwards:
 
 ```json
