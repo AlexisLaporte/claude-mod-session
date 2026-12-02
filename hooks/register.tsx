@@ -649,7 +649,7 @@ const WRITE_TOOL = 'ecrire'
 const MAIL_HEAD = /^Messages? reçus? d'autres sessions/
 const ROLE_TOOL = 'role'
 // Le réveil d'une session fermée est refusé au-delà de ces seuils : le message l'attend.
-const WAKE_MAX_OPEN = 25
+const WAKE_MAX_OPEN = 35
 const WAKE_MIN_FREE_GB = 4
 // Une session rouverte par un réveil se referme après ce délai sans activité ni geste de la personne.
 const WOKEN_IDLE_MS = 30 * 60 * 1000
@@ -1316,7 +1316,7 @@ export const register: Register = on => {
       name: WRITE_TOOL,
       isDeferred: false,
       description: 'Écrit à une autre session Claude Code de ce poste, désignée par son nom ou son rôle (ceux de /sessions), même fermée : '
-        + 'le message attend dans sa boîte et elle le lit comme un tour dès qu\'elle est ouverte et libre. reveiller: true rouvre une session fermée pour qu\'elle le lise tout de suite, sauf au-delà de 25 sessions ouvertes ou sous 4 Go de mémoire libre ; rouverte ainsi, elle se referme seule après 30 min sans activité si personne ne la reprend : ne réveille que pour un travail qui ne peut pas attendre. '
+        + 'le message attend dans sa boîte et elle le lit comme un tour dès qu\'elle est ouverte et libre. reveiller: true rouvre une session fermée pour qu\'elle le lise tout de suite, sauf au-delà de 35 sessions ouvertes ou sous 4 Go de mémoire libre ; rouverte ainsi, elle se referme seule après 30 min sans activité si personne ne la reprend : ne réveille que pour un travail qui ne peut pas attendre. '
         + 'À préférer à SendMessage dès que la destinataire peut être fermée.',
       inputSchema: {
         type: 'object',
