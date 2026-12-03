@@ -13,8 +13,9 @@ The interface text is in French.
 - `/group <name>` names the terminal window; every session in it joins the group. `/group open <name>` reopens the closed members of a group, `/group close` closes its tabs (refused while a member is working, unless `--force`), `/group -` leaves the group.
 - A tool for the model, `role`, lets the session take a role itself: the first one with no question, a change of role only with the person's approval; with no card, it says where to write one.
 - A tool for the model, `goal`, keeps a role's current objective next to its card (`<role>.goal.json`): one or two active, the last five kept. The session proposes one and the person decides; the role's supervisor (the first quoted name on the card's `Superviseur :` line) sets one without asking. The objective is sent under the card, its title shows in the status line, `/sessions` and the group directory; it never stands for approval of a step.
-- A tool for the model, `ecrire`, sends a message to another session by name or role, even a closed one: the message waits in its mailbox and is read as a turn when the session is open and free. It can also reopen the session.
-- The status line shows the role and the group. A session with no role gets a reminder above the prompt. A warning shows when two live sessions hold the same role.
+- A tool for the model, `ecrire`, sends a message to another session by name or role, even a closed one: the message waits in its mailbox and is read as a turn when the session is open and free. It can also wake a closed session: `reveiller: true` reopens it in a tab of its group's window, `reveiller: "fond"` resumes it in the background (`claude --bg`), with no window, for a one-off task. Waking is refused above 35 open sessions or under 4 GB of free memory. A woken session closes (or stops) by itself after 30 minutes without activity unless the person takes it over.
+- The status line shows the role and the group, the sessions waiting for the person, and the background sessions blocked on a question; `/next` goes to the next one (a background session opens in a tab through `claude attach`).
+- A session with no role gets a reminder above the prompt. A warning shows when two live sessions hold the same role.
 
 ## Role cards
 
@@ -28,7 +29,7 @@ A folder can set the group of the sessions started in it with `.claude/session.j
 { "groupe": "olneia" }
 ```
 
-The folder's group wins over the terminal window's; a window with no group takes it. See [`examples/.claude/roles/`](examples/.claude/roles/).
+A session's group is its folder's; with none, the group of its role's card (its subfolder; a cross-group card sets none); with neither, its terminal window's. A window with no group takes the session's. See [`examples/.claude/roles/`](examples/.claude/roles/).
 
 The card is sent to the model as an instruction file: present at start, on `--resume` and after `/compact`. Edit it on disk and the new version reaches the session within a few seconds, at its next turn. The role is bound to the session id, not to its name; a fork inherits its parent's role and group.
 

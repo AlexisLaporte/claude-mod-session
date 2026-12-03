@@ -8,9 +8,9 @@ import type { Register } from 'claude-code'
 //   « .claude/roles/<groupe>/<rôle>.md », le dossier cherché en remontant depuis
 //   son dossier, envoyée comme un fichier d'instructions et renvoyée quand elle
 //   change sur disque. /role propose les fiches de son groupe et les transverses.
-// - Le groupe : sa fenêtre, nommée ; un onglet ouvert dedans le rejoint. Un
-//   dossier peut fixer le groupe de ses sessions : « .claude/session.json »,
-//   { "groupe": "<nom>" }, cherché en remontant ; la fenêtre nommée l'emporte.
+// - Le groupe : celui du dossier (« .claude/session.json », { "groupe": "<nom>" },
+//   cherché en remontant), sinon celui de la fiche de son rôle (son sous-dossier),
+//   sinon celui de sa fenêtre, nommée ; un onglet ouvert dedans le rejoint.
 // Le terminal n'est connu que par un adaptateur, un exécutable externe
 // (SESSION_TERMINAL, sinon terminals/kitty livré avec le mod) : il dit où tourne
 // la session et sait aller à un onglet, l'ouvrir ou le fermer. Sans lui, le mod
@@ -26,6 +26,8 @@ type Entry = {
   sid: string; name?: string; role?: string; rolesDir?: string; group?: string; cwd: string
   profile: string; transcript: string; term?: Place; at: number; busy: boolean; closedAt?: number
   waiting?: 'question' | 'réponse'; waitingSince?: number; goal?: string
+  // Lancée en arrière-plan (claude --bg) : pas d'onglet, « claude attach » pour la voir.
+  isBackground?: boolean
 }
 // group : le sous-dossier de la fiche ; '' pour une fiche transverse (à la racine).
 type Role = { name: string; group: string; path: string }
@@ -62,6 +64,7 @@ const S: {
   name?: string; role?: string; group?: string; dirGroup?: string; rolesDir: string; fiche: Fiche | null
   term?: Place; termAt: number; busy: boolean; pendingName?: string; creating?: string; isOneShot?: boolean
   askingSince?: number; doneAt?: number; renameAt?: number; isMailTurn?: boolean; wokenAt?: number; lastTurnAt?: number
+  isBackground?: boolean
 } = { sid: '', home: '', base: '', cwd: '', profile: '', transcript: '', rolesDir: '', fiche: null, termAt: 0, busy: false }
 
 function key(name: string) {
@@ -588,7 +591,7 @@ async function writeEntry($: any, closedAt?: number) {
     sid: S.sid, name: S.name, role: S.role, rolesDir: S.rolesDir || undefined, group: S.group, cwd: S.cwd,
     profile: S.profile, transcript: S.transcript, term: S.term, at: await $.clock.now(), busy: S.busy, closedAt,
     ...waitingOf(),
-    goal: shortTitle(S.fiche?.goals),
+    goal: shortTitle(S.fiche?.goals), isBackground: S.isBackground || undefined,
   }
   await $.fs.write(entryPath(S.sid), JSON.stringify(entry))
 }
@@ -713,7 +716,32 @@ async function findTarget($: any, to: string): Promise<Entry> {
   return found.sort((a, b) => b.at - a.at)[0]!
 }
 
-async function sendMail($: any, to: string, text: string, isWaking: boolean) {
+// Réveiller une session fermée : dans un onglet de la fenêtre de son groupe, ou
+// en arrière-plan (claude --bg), sans fenêtre, pour une tâche ponctuelle.
+type Wake = 'onglet' | 'fond'
+
+function wakeOf(asked: unknown): Wake | undefined {
+  if (asked === undefined || asked === false) return undefined
+  if (asked === true) return 'onglet'
+  if (asked === 'fond') return 'fond'
+  throw new Error(`reveiller : true (onglet), "fond" (arrière-plan) ou false, pas ${JSON.stringify(asked)}.`)
+}
+
+function attachCommand(entry: Entry) {
+  return `claude attach ${entry.sid.slice(0, 8)}`
+}
+
+// Reprend la session en arrière-plan, sans invite : le mod lui remet son courrier au démarrage.
+async function wakeInBackground($: any, entry: Entry): Promise<string> {
+  const out = await $.process.run(['env', '-C', entry.cwd, 'claude', '--bg', '--resume', entry.sid], { timeoutMs: 60000 })
+  if (out.exitCode !== 0) {
+    return `« ${who(entry)} » est fermée et son réveil en arrière-plan a échoué (${(out.stderr || out.stdout).trim()}). Le message l'attend et sera lu à sa réouverture.`
+  }
+  return `« ${who(entry)} » était fermée : réveillée en arrière-plan, sans fenêtre ; elle lit le message en démarrant et s'arrête seule après 30 min sans activité. La personne la voit par ${attachCommand(entry)}.`
+}
+
+async function sendMail($: any, to: string, text: string, wake: Wake | undefined) {
+  const isWaking = wake !== undefined
   if (!text.trim()) throw new Error('Message vide.')
   const archivedAsked = await archivedNamed($, to.trim().replace(/^@/, ''))
   if (archivedAsked) throw new Error(`Le rôle « ${archivedAsked.name} » est archivé : message refusé, il ne sera pas lu. Le désarchiver : outil ${ROLE_TOOL}, paramètre « desarchiver ».`)
@@ -731,6 +759,7 @@ async function sendMail($: any, to: string, text: string, isWaking: boolean) {
   if (isAliveNow) return `Remis à « ${who(target)} » (ouverte) : elle le lira à son prochain moment libre.`
   if (refusal) return `« ${who(target)} » est fermée et le réveil est refusé : ${refusal}. Le message l'attend et sera lu à sa réouverture.`
   if (!isWaking) return `« ${who(target)} » est fermée : le message l'attend et sera lu à sa réouverture.`
+  if (wake === 'fond') return wakeInBackground($, target)
   return `« ${who(target)} » était fermée. ${await reopen($, [target])} Elle lira le message en démarrant.`
 }
 
@@ -804,13 +833,23 @@ async function loadIdentity($: any, isAdopted = false) {
   S.role = S.role ?? (await findRole($, S.name))?.name
 }
 
-// Le groupe fixé par le dossier l'emporte ; sinon la fenêtre nommée ; une
+// Le groupe que la session ne tient pas de sa fenêtre : celui de son dossier,
+// sinon celui de la fiche de son rôle (une fiche transverse n'en fixe pas).
+function fixedGroup(): string | undefined {
+  return S.dirGroup ?? (S.fiche?.group || undefined)
+}
+
+function fixedBy() {
+  return S.dirGroup ? `son dossier (${DIR_CONFIG})` : 'la fiche de son rôle'
+}
+
+// Le groupe fixé (dossier, sinon fiche) l'emporte ; sinon la fenêtre nommée ; une
 // session d'un groupe dans une fenêtre sans nom (rouverte) lui donne son groupe.
 async function syncGroup($: any) {
-  if (S.dirGroup) {
-    // Le dossier fixe le groupe : il l'emporte sur la fenêtre ; une fenêtre
-    // sans groupe le prend.
-    S.group = S.dirGroup
+  const fixed = fixedGroup()
+  if (fixed) {
+    // Le groupe fixé l'emporte sur la fenêtre ; une fenêtre sans groupe le prend.
+    S.group = fixed
     if (S.term && !S.isOneShot && !(await readJson($, claimPath(S.term)))) await $.fs.write(claimPath(S.term), JSON.stringify({ group: S.group }))
     return
   }
@@ -822,12 +861,13 @@ async function syncGroup($: any) {
 
 // Un nom de groupe, ou undefined : la fenêtre (toutes ses sessions) n'a plus de groupe.
 async function setGroup($: any, group: string | undefined) {
-  S.group = S.dirGroup ?? group
+  const fixed = fixedGroup()
+  S.group = fixed ?? group
   if (S.term) await $.fs.write(claimPath(S.term), JSON.stringify({ group: group ?? null }))
   await writeEntry($)
   await showStatus($)
-  if (S.dirGroup && group !== S.dirGroup) {
-    return `${S.term ? `Fenêtre mise dans ${group ? `« ${group} »` : 'aucun groupe'}` : 'Rien de changé'} ; cette session reste dans « ${S.dirGroup} », fixé par son dossier (${DIR_CONFIG}).`
+  if (fixed && group !== fixed) {
+    return `${S.term ? `Fenêtre mise dans ${group ? `« ${group} »` : 'aucun groupe'}` : 'Rien de changé'} ; cette session reste dans « ${fixed} », fixé par ${fixedBy()}.`
   }
   if (!group) return S.term ? 'Plus de groupe pour les sessions de cette fenêtre.' : 'Plus de groupe pour cette session.'
   return S.term
@@ -845,13 +885,16 @@ async function setName($: any, name: string) {
 }
 
 // Ce que la ligne d'état montre ; recalculé à chaque battement, redessiné s'il change.
-type Status = { role?: string; goal?: string; warn?: string; group?: string; asking: number; done: number }
-let status: Status = { asking: 0, done: 0 }
+// background : les sessions en arrière-plan qui attendent une réponse ; sans
+// onglet, personne ne les verrait.
+type Status = { role?: string; goal?: string; warn?: string; group?: string; asking: number; background: number; done: number }
+let status: Status = { asking: 0, background: 0, done: 0 }
 
 async function showStatus($: any) {
   const others = (await waitingList($)).filter(one => one.sid !== S.sid)
-  const asking = others.filter(one => one.waiting === 'question').length
-  const next: Status = { group: S.group, asking, done: others.length - asking }
+  const questions = others.filter(one => one.waiting === 'question')
+  const background = questions.filter(one => one.isBackground).length
+  const next: Status = { group: S.group, asking: questions.length - background, background, done: others.length - questions.length }
   if (S.fiche) {
     next.role = S.fiche.name
     next.goal = shortTitle(S.fiche.goals)
@@ -873,8 +916,9 @@ function statusRow($: any, e: any) {
   if (status.warn) items.push(<Text key="warn" color="warning">⚠ {status.warn}</Text>)
   if (status.group) items.push(<Text key="group"><Text dimColor>groupe </Text>{status.group}</Text>)
   if (status.asking) items.push(<Text key="ask" color="warning">⏳ {status.asking} question{status.asking > 1 ? 's' : ''} pour toi</Text>)
+  if (status.background) items.push(<Text key="bg" color="warning">⏸ {status.background} en arrière-plan bloquée{status.background > 1 ? 's' : ''}</Text>)
   if (status.done) items.push(<Text key="done" dimColor>✓ {status.done} tour{status.done > 1 ? 's' : ''} fini{status.done > 1 ? 's' : ''} à lire</Text>)
-  if (status.asking || status.done) items.push(<Text key="go" dimColor>/next</Text>)
+  if (status.asking || status.background || status.done) items.push(<Text key="go" dimColor>/next</Text>)
   if (!items.length) return null
   return (
     <Box key="session" flexDirection="row" gap={2}>
@@ -894,8 +938,8 @@ async function adoptSession($: any, sid: string) {
   S.renameAt = undefined
   S.creating = undefined
   await loadIdentity($, true)
-  S.group = S.dirGroup ?? S.group
   S.fiche = await readFiche($, S.role)
+  S.group = fixedGroup() ?? S.group
   $.ui.invalidate('prompt.context')
 }
 
@@ -930,12 +974,13 @@ async function tick($: any) {
 // Une session rouverte par un réveil, que personne n'a reprise, se referme après
 // WOKEN_IDLE_MS sans tour ni question ; sa conversation reste à rouvrir.
 async function sleepIfWokenIdle($: any, now: number) {
-  if (!S.wokenAt || S.busy || S.askingSince || !S.term) return
+  if (!S.wokenAt || S.busy || S.askingSince || (!S.term && !S.isBackground)) return
   if (now - Math.max(S.wokenAt, S.lastTurnAt ?? 0) < WOKEN_IDLE_MS) return
   if (await $.fs.exists(inboxDir(S.sid)) && (await $.fs.list(inboxDir(S.sid))).length) return
   S.wokenAt = undefined
   await writeEntry($, now)
-  await terminal($, 'close', S.term.place)
+  if (S.isBackground) await $.process.run(['claude', 'stop', S.sid.slice(0, 8)], { timeoutMs: 30000 })
+  else await terminal($, 'close', S.term!.place)
 }
 
 // ---------- Ouvrir, aller, fermer ----------
@@ -949,6 +994,7 @@ function resumeCommand(entry: Entry) {
 }
 
 async function focus($: any, entry: Entry) {
+  if (entry.isBackground) return attachTab($, entry)
   if (!entry.term) return `« ${who(entry)} » : fenêtre inconnue. Pour la reprendre ailleurs : cd ${entry.cwd} && ${resumeCommand(entry)}`
   try {
     await terminal($, 'focus', entry.term.place)
@@ -956,6 +1002,18 @@ async function focus($: any, entry: Entry) {
   } catch (err: any) {
     return `Impossible d'atteindre l'onglet de « ${who(entry)} » : ${err?.message ?? err}`
   }
+}
+
+// Une session en arrière-plan n'a pas d'onglet : on lui en ouvre un, dans la
+// fenêtre de cette session, qui s'y attache.
+async function attachTab($: any, entry: Entry) {
+  const command = attachCommand(entry)
+  try {
+    await terminal($, 'open', { near: S.term?.place ?? null, title: S.group ?? null, tabs: [{ cwd: entry.cwd, command }] })
+  } catch (err: any) {
+    return `« ${who(entry)} » tourne en arrière-plan ; pour la voir : ${command} (onglet refusé : ${err?.message ?? err})`
+  }
+  return `« ${who(entry)} » tourne en arrière-plan : ouverte dans un onglet (${command}).`
 }
 
 // Rouvre des sessions fermées : en onglets dans la fenêtre vivante de leur
@@ -969,11 +1027,20 @@ async function reopen($: any, asked: Entry[]): Promise<string> {
   return (await reopenTabs($, list)) + note
 }
 
+// Le groupe d'une session inscrite : celui de son dossier, sinon celui de la
+// fiche de son rôle, l'emportent sur celui qu'elle avait à sa fermeture, qui
+// peut dater d'avant ces réglages ou venir de la fenêtre où elle tournait.
+async function groupOf($: any, entry: Entry): Promise<string | undefined> {
+  const byDir = await findDirGroup($, entry.cwd)
+  if (byDir) return byDir
+  const isSameRoles = !entry.rolesDir || entry.rolesDir === S.rolesDir
+  const groups = new Set(isSameRoles && entry.role ? (await roles($)).filter(one => one.group && key(one.name) === key(entry.role!)).map(one => one.group) : [])
+  return groups.size === 1 ? [...groups][0] : entry.group
+}
+
 async function reopenTabs($: any, list: Entry[]): Promise<string> {
   const now = await $.clock.now()
-  // Le groupe fixé par le dossier de la session l'emporte sur celui qu'elle avait
-  // à sa fermeture, qui peut dater d'avant ce réglage.
-  const group = (await findDirGroup($, list[0]!.cwd)) ?? list[0]!.group
+  const group = await groupOf($, list[0]!)
   const host = group ? (await entries($)).find(one => one.group === group && isAlive(one, now) && one.term) : undefined
   const tabs = list.map(one => ({ cwd: one.cwd, command: resumeCommand(one) }))
   try {
@@ -1283,6 +1350,7 @@ export const register: Register = on => {
     $.ui.status(undefined)
     const args = await launchArgs($)
     S.isOneShot = args.includes('-p') || args.includes('--print')
+    S.isBackground = (await $.env.get('CLAUDE_CODE_SESSION_KIND')) === 'bg'
     await loadIdentity($)
     S.group = S.dirGroup ?? S.group
     await $.command.register({ name: 'moi', description: 'Cette session : nom, rôle, groupe (voir, modifier)' })
@@ -1316,14 +1384,14 @@ export const register: Register = on => {
       name: WRITE_TOOL,
       isDeferred: false,
       description: 'Écrit à une autre session Claude Code de ce poste, désignée par son nom ou son rôle (ceux de /sessions), même fermée : '
-        + 'le message attend dans sa boîte et elle le lit comme un tour dès qu\'elle est ouverte et libre. reveiller: true rouvre une session fermée pour qu\'elle le lise tout de suite, sauf au-delà de 35 sessions ouvertes ou sous 4 Go de mémoire libre ; rouverte ainsi, elle se referme seule après 30 min sans activité si personne ne la reprend : ne réveille que pour un travail qui ne peut pas attendre. '
+        + 'le message attend dans sa boîte et elle le lit comme un tour dès qu\'elle est ouverte et libre. reveiller rouvre une session fermée pour qu\'elle le lise tout de suite : true dans un onglet de la fenêtre de son groupe, "fond" en arrière-plan sans fenêtre (une tâche ponctuelle : compte rendu, brouillon) ; refusé au-delà de 35 sessions ouvertes ou sous 4 Go de mémoire libre. Réveillée, elle se referme seule après 30 min sans activité si personne ne la reprend : ne réveille que pour un travail qui ne peut pas attendre. '
         + 'À préférer à SendMessage dès que la destinataire peut être fermée.',
       inputSchema: {
         type: 'object',
         properties: {
           to: { type: 'string', description: 'Nom ou rôle de la session destinataire (ex. « backend »)' },
           message: { type: 'string', description: 'Le message, lisible sans le contexte de cette session' },
-          reveiller: { type: 'boolean', description: 'Rouvrir la destinataire si elle est fermée (défaut : non, elle lira à sa réouverture)' },
+          reveiller: { type: ['boolean', 'string'], enum: [true, false, 'fond'], description: 'Rouvrir la destinataire si elle est fermée : true dans un onglet, "fond" en arrière-plan (défaut : non, elle lira à sa réouverture)' },
         },
         required: ['to', 'message'],
       },
@@ -1387,7 +1455,7 @@ export const register: Register = on => {
 
   on('tool.run', { tool: 'mcp__session__ecrire' as any }, async ($, e: any) => {
     try {
-      return { result: await sendMail($, String(e.to ?? ''), String(e.message ?? ''), e.reveiller === true) }
+      return { result: await sendMail($, String(e.to ?? ''), String(e.message ?? ''), wakeOf(e.reveiller)) }
     } catch (err: any) {
       return { deny: err?.message ?? String(err) }
     }

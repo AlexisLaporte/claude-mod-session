@@ -48,6 +48,25 @@ def dir_group(cwd):
     return None
 
 
+def roles_dir(entry):
+    """Le dossier des fiches de la session : celui inscrit, sinon le premier .claude/roles en remontant."""
+    if entry.get("rolesDir"):
+        return Path(entry["rolesDir"])
+    for folder in [Path(entry["cwd"]), *Path(entry["cwd"]).parents]:
+        if (folder / ".claude/roles").is_dir():
+            return folder / ".claude/roles"
+    return None
+
+
+def card_group(entry):
+    """Le groupe de la fiche du rôle (son sous-dossier), s'il est unique ; None sinon."""
+    roles, role = roles_dir(entry), entry.get("role")
+    if not roles or not role:
+        return None
+    groups = {card.parent.name for card in roles.glob(f"*/{role}.md") if not card.parent.name.startswith(("_", "."))}
+    return groups.pop() if len(groups) == 1 else None
+
+
 def is_archived(entry):
     """Le rôle (ou, sans rôle, le nom) a sa fiche dans un dossier « _archives »."""
     name = entry.get("role") or entry.get("name")
@@ -79,7 +98,7 @@ def lost_at_shutdown():
 def by_group(entries):
     groups = {}
     for one in entries:
-        group = dir_group(one["cwd"]) or one.get("group")
+        group = dir_group(one["cwd"]) or card_group(one) or one.get("group")
         groups.setdefault(group, []).append(one)
     for list_ in groups.values():
         list_.sort(key=lambda one: (one.get("term") or {}).get("order", 99))
