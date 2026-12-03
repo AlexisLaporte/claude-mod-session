@@ -42,6 +42,9 @@ type Goals = { actifs: Goal[]; historique: PastGoal[] }
 const BEAT_MS = 5000
 const TERM_MS = 30000
 const STALE_MS = 30000
+// Une session fermée (ou perdue) depuis plus longtemps sort du registre vers l'archive :
+// chaque battement de chaque session parcourt le registre.
+const ARCHIVE_MS = 2 * 24 * 60 * 60 * 1000
 // Un /rename lancé attend la fin du tour en cours : on ne le relance qu'après ce délai.
 const RENAME_MS = 60000
 const CHUNK = 4 * 1024 * 1024
@@ -580,6 +583,15 @@ function entryPath(sid: string) {
   return `${S.base}/sessions/${sid}.json`
 }
 
+function archivePath(sid: string) {
+  return `${S.base}/sessions-archive/${sid}.json`
+}
+
+// L'inscription d'une session, encore au registre ou déjà archivée (une vieille session reprise).
+async function readEntry($: any, sid: string): Promise<Entry | undefined> {
+  return (await readJson($, entryPath(sid))) ?? (await readJson($, archivePath(sid)))
+}
+
 function claimPath(term: Place) {
   return `${S.base}/windows/${encodeURIComponent(term.window)}.json`
 }
@@ -596,20 +608,41 @@ async function writeEntry($: any, closedAt?: number) {
   await $.fs.write(entryPath(S.sid), JSON.stringify(entry))
 }
 
+// Ce qu'on a lu de chaque fichier du registre, à sa date de modification : un
+// battement ne relit que les inscriptions qui ont changé depuis le précédent.
+const registry = new Map<string, { mtimeMs: number; entry?: Entry; hasTranscript: boolean }>()
+
 // Toutes les sessions inscrites, sauf celles qui n'ont jamais reçu de message
-// (pas de transcript : rien à reprendre).
+// (pas de transcript : rien à reprendre). Au passage, archive celles fermées
+// depuis plus de ARCHIVE_MS.
 async function entries($: any): Promise<Entry[]> {
   const dir = `${S.base}/sessions`
   if (!(await $.fs.exists(dir))) return []
+  const now = await $.clock.now()
   const all: Entry[] = []
+  const seen = new Set<string>()
   for (const one of await $.fs.list(dir)) {
     if (one.kind !== 'file' || !one.name.endsWith('.json')) continue
-    const entry: Entry | undefined = await readJson($, `${dir}/${one.name}`)
+    seen.add(one.name)
+    let known = registry.get(one.name)
+    if (!known || known.mtimeMs !== one.mtimeMs) {
+      const entry: Entry | undefined = await readJson($, `${dir}/${one.name}`)
+      const hasTranscript = !!entry?.transcript && (await $.fs.exists(entry.transcript))
+      known = { mtimeMs: one.mtimeMs, entry, hasTranscript }
+      registry.set(one.name, known)
+    }
+    const { entry } = known
     if (!entry?.sid) continue
-    const isEmpty = !entry.transcript || !(await $.fs.exists(entry.transcript))
-    if (isEmpty && entry.sid !== S.sid) continue
+    if (entry.sid !== S.sid && !isAlive(entry, now) && now - (entry.closedAt ?? entry.at) > ARCHIVE_MS) {
+      // Une autre session peut l'archiver au même moment : son déplacement suffit.
+      await $.fs.rename(`${dir}/${one.name}`, archivePath(entry.sid)).catch(() => undefined)
+      registry.delete(one.name)
+      continue
+    }
+    if (!known.hasTranscript && entry.sid !== S.sid) continue
     all.push(entry)
   }
+  for (const name of registry.keys()) if (!seen.has(name)) registry.delete(name)
   return all
 }
 
@@ -817,7 +850,7 @@ async function twinOf($: any, role: string): Promise<Entry | undefined> {
 // l'ancien mod « roles » ; sinon celui de la session reprise (fork) ; sinon,
 // une fois, le nom de la session s'il a une fiche.
 async function loadIdentity($: any, isAdopted = false) {
-  const mine: Entry | undefined = await readJson($, entryPath(S.sid))
+  const mine = await readEntry($, S.sid)
   // Les arguments de lancement (-n, -r) valent pour la session lancée, pas pour celle reprise ensuite par /resume.
   const args = isAdopted ? [] : await launchArgs($)
   S.group = mine?.group
@@ -826,7 +859,7 @@ async function loadIdentity($: any, isAdopted = false) {
   if (S.role) return
   const resumed = argAfter(args, ['-r', '--resume'])
   if (resumed && resumed !== S.sid) {
-    const parent: Entry | undefined = await readJson($, entryPath(resumed))
+    const parent = await readEntry($, resumed)
     S.role = parent?.role
     S.group = S.group ?? parent?.group
   }
