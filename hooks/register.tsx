@@ -66,7 +66,7 @@ const S: {
   sid: string; home: string; base: string; cwd: string; profile: string; transcript: string
   name?: string; role?: string; group?: string; dirGroup?: string; rolesDir: string; fiche: Fiche | null
   term?: Place; termAt: number; busy: boolean; pendingName?: string; creating?: string; isOneShot?: boolean
-  askingSince?: number; doneAt?: number; renameAt?: number; isMailTurn?: boolean; wokenAt?: number; lastTurnAt?: number
+  askingSince?: number; doneAt?: number; renameAt?: number; isMailTurn?: boolean; wokenAt?: number; lastTurnAt?: number; wakeScanAt?: number
   isBackground?: boolean
 } = { sid: '', home: '', base: '', cwd: '', profile: '', transcript: '', rolesDir: '', fiche: null, termAt: 0, busy: false }
 
@@ -689,6 +689,11 @@ const WAKE_MAX_OPEN = 35
 const WAKE_MIN_FREE_GB = 4
 // Une session rouverte par un réveil se referme après ce délai sans activité ni geste de la personne.
 const WOKEN_IDLE_MS = 30 * 60 * 1000
+// Réveil différé : un réveil refusé est rejoué dès que le poste repasse sous les
+// seuils, une session à la fois, au plus une par WAKE_GAP_MS sur tout le poste.
+const WAKE_SCAN_MS = 30 * 1000
+const WAKE_GAP_MS = 60 * 1000
+const WAKE_LOCK_STALE_MS = 2 * 60 * 1000
 
 // La mémoire disponible du poste, en Go ; undefined si /proc/meminfo est illisible.
 async function freeMemoryGb($: any): Promise<number | undefined> {
@@ -788,12 +793,73 @@ async function sendMail($: any, to: string, text: string, wake: Wake | undefined
   const isAliveNow = isAlive(target, now)
   const refusal = isWaking && !isAliveNow ? await wakeRefusal($) : undefined
   const isWake = isWaking && !isAliveNow && !refusal
-  await $.fs.write(`${dir}/${now}-${S.sid.slice(0, 8)}.json`, JSON.stringify({ from: S.name ?? S.fiche?.name ?? S.sid.slice(0, 8), fromSid: S.sid, at: now, text, isWake }))
+  const letter: Letter = { from: S.name ?? S.fiche?.name ?? S.sid.slice(0, 8), fromSid: S.sid, at: now, text, isWake, deferredWake: refusal ? wake : undefined }
+  await $.fs.write(`${dir}/${now}-${S.sid.slice(0, 8)}.json`, JSON.stringify(letter))
   if (isAliveNow) return `Remis à « ${who(target)} » (ouverte) : elle le lira à son prochain moment libre.`
-  if (refusal) return `« ${who(target)} » est fermée et le réveil est refusé : ${refusal}. Le message l'attend et sera lu à sa réouverture.`
+  if (refusal) return `« ${who(target)} » est fermée et son réveil est remis à plus tard (${refusal}) : il partira seul dès que le poste repasse sous les seuils, une session à la fois. Le message l'attend d'ici là.`
   if (!isWaking) return `« ${who(target)} » est fermée : le message l'attend et sera lu à sa réouverture.`
   if (wake === 'fond') return wakeInBackground($, target)
   return `« ${who(target)} » était fermée. ${await reopen($, [target])} Elle lira le message en démarrant.`
+}
+
+// deferredWake : le réveil demandé, refusé à l'envoi, à rejouer (wakeDeferred).
+type Letter = { from: string; fromSid?: string; at: number; text: string; isWake?: boolean; deferredWake?: Wake }
+
+// Les sessions fermées dont une lettre attend un réveil différé, la plus ancienne demande d'abord.
+async function deferredWakes($: any, now: number): Promise<{ entry: Entry; paths: string[]; wake: Wake; at: number }[]> {
+  const inbox = `${S.base}/inbox`
+  if (!(await $.fs.exists(inbox))) return []
+  const all = await entries($)
+  const found: { entry: Entry; paths: string[]; wake: Wake; at: number }[] = []
+  for (const dir of await $.fs.list(inbox)) {
+    if (dir.kind !== 'dir') continue
+    const entry = all.find(one => one.sid === dir.name)
+    if (!entry || isAlive(entry, now)) continue
+    const paths: string[] = []
+    let wake: Wake = 'fond'
+    let at = Infinity
+    for (const file of await $.fs.list(`${inbox}/${dir.name}`)) {
+      const path = `${inbox}/${dir.name}/${file.name}`
+      const letter: Letter | undefined = file.kind === 'file' ? await readJson($, path) : undefined
+      if (!letter?.deferredWake) continue
+      paths.push(path)
+      if (letter.deferredWake === 'onglet') wake = 'onglet'
+      at = Math.min(at, letter.at)
+    }
+    if (paths.length && !(await archivedOf($, entry))) found.push({ entry, paths, wake, at })
+  }
+  return found.sort((a, b) => a.at - b.at)
+}
+
+// Rejoue le plus ancien réveil refusé si le poste est repassé sous les seuils.
+// Un verrou (mkdir, atomique) et la date du dernier réveil, communs au poste,
+// font qu'une seule session réveille, au plus une par WAKE_GAP_MS.
+async function wakeDeferred($: any, now: number) {
+  if (S.isOneShot || !S.base || now - (S.wakeScanAt ?? 0) < WAKE_SCAN_MS) return
+  S.wakeScanAt = now
+  const waiting = await deferredWakes($, now)
+  if (!waiting.length || (await wakeRefusal($))) return
+  const lock = `${S.base}/wake.lock`
+  if ((await $.process.run(['mkdir', lock])).exitCode !== 0) {
+    const { mtimeMs } = await $.fs.stat(lock)
+    if (now - mtimeMs > WAKE_LOCK_STALE_MS) await $.process.run(['rmdir', lock])
+    return
+  }
+  try {
+    const lastPath = `${S.base}/wake-at`
+    const last = (await $.fs.exists(lastPath)) ? Number(await $.fs.read(lastPath)) : 0
+    if (now - last < WAKE_GAP_MS) return
+    await $.fs.write(lastPath, String(now))
+    const { entry, paths, wake } = waiting[0]!
+    for (const path of paths) {
+      const letter: Letter | undefined = await readJson($, path)
+      if (letter) await $.fs.write(path, JSON.stringify({ ...letter, isWake: true, deferredWake: undefined }))
+    }
+    if (wake === 'fond') await wakeInBackground($, entry)
+    else await reopen($, [entry])
+  } finally {
+    await $.process.run(['rmdir', lock])
+  }
 }
 
 async function deliverMail($: any) {
@@ -803,7 +869,7 @@ async function deliverMail($: any) {
   const files: string[] = (await $.fs.list(dir)).filter((one: any) => one.kind === 'file' && one.name.endsWith('.json')).map((one: any) => one.name).sort()
   if (!files.length) return
   const now = await $.clock.now()
-  const letters: { from: string; at: number; text: string; isWake?: boolean }[] = []
+  const letters: Letter[] = []
   for (const name of files) {
     const letter = await readJson($, `${dir}/${name}`)
     await $.process.run(['rm', '-f', `${dir}/${name}`])
@@ -1002,6 +1068,7 @@ async function tick($: any) {
   await showStatus($)
   await deliverMail($)
   await sleepIfWokenIdle($, now)
+  await wakeDeferred($, now)
 }
 
 // Une session rouverte par un réveil, que personne n'a reprise, se referme après
@@ -1417,7 +1484,7 @@ export const register: Register = on => {
       name: WRITE_TOOL,
       isDeferred: false,
       description: 'Écrit à une autre session Claude Code de ce poste, désignée par son nom ou son rôle (ceux de /sessions), même fermée : '
-        + 'le message attend dans sa boîte et elle le lit comme un tour dès qu\'elle est ouverte et libre. reveiller rouvre une session fermée pour qu\'elle le lise tout de suite : true dans un onglet de la fenêtre de son groupe, "fond" en arrière-plan sans fenêtre (une tâche ponctuelle : compte rendu, brouillon) ; refusé au-delà de 35 sessions ouvertes ou sous 4 Go de mémoire libre. Réveillée, elle se referme seule après 30 min sans activité si personne ne la reprend : ne réveille que pour un travail qui ne peut pas attendre. '
+        + 'le message attend dans sa boîte et elle le lit comme un tour dès qu\'elle est ouverte et libre. reveiller rouvre une session fermée pour qu\'elle le lise tout de suite : true dans un onglet de la fenêtre de son groupe, "fond" en arrière-plan sans fenêtre (une tâche ponctuelle : compte rendu, brouillon) ; au-delà de 35 sessions ouvertes ou sous 4 Go de mémoire libre, le réveil est remis à plus tard et part seul dès que le poste repasse sous ces seuils. Réveillée, elle se referme seule après 30 min sans activité si personne ne la reprend : ne réveille que pour un travail qui ne peut pas attendre. '
         + 'À préférer à SendMessage dès que la destinataire peut être fermée.',
       inputSchema: {
         type: 'object',
