@@ -80,19 +80,31 @@ def is_archived(entry):
 
 
 def lost_at_shutdown():
+    """Les sessions perdues à l'arrêt, et les fiches du registre illisibles (une
+    extinction en pleine écriture) : signalées, elles n'empêchent pas les autres reprises."""
     boot_ms = boot_time() * 1000
-    lost = []
+    lost, unreadable = [], []
     for file in (BASE / "sessions").glob("*.json"):
-        entry = json.loads(file.read_text())
+        try:
+            entry = json.loads(file.read_text())
+        except (OSError, ValueError):
+            unreadable.append(file)
+            continue
         if entry.get("closedAt") or entry.get("at", 0) >= boot_ms:
             continue
         if not entry.get("transcript") or not Path(entry["transcript"]).is_file():
             continue
         lost.append(entry)
     if not lost:
-        return []
+        return [], unreadable
     shutdown_ms = max(one["at"] for one in lost)
-    return [one for one in lost if one["at"] >= shutdown_ms - WINDOW_S * 1000 and not is_archived(one)]
+    return [one for one in lost if one["at"] >= shutdown_ms - WINDOW_S * 1000 and not is_archived(one)], unreadable
+
+
+def report_unreadable(files):
+    for file in files:
+        print(f"Illisible : {file}. Si la session {file.stem} était ouverte à l'arrêt, "
+              f"la rouvrir à la main : claude --resume {file.stem}", file=sys.stderr)
 
 
 def by_group(entries):
@@ -123,7 +135,9 @@ def main():
     if marker.exists() and "--force" not in sys.argv[1:]:
         print(f"Reprise déjà faite pour ce démarrage ({marker}) ; --force pour la refaire.")
         return
-    groups = by_group(lost_at_shutdown())
+    lost, unreadable = lost_at_shutdown()
+    report_unreadable(unreadable)
+    groups = by_group(lost)
     if not groups:
         print("Aucune session ouverte à l'arrêt.")
         return

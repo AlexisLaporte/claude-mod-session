@@ -74,6 +74,16 @@ function key(name: string) {
   return name.normalize('NFC').toLowerCase()
 }
 
+// Écrit un fichier d'un coup : un fichier temporaire, puis renommé. Une extinction
+// en pleine écriture laisse l'ancien contenu, jamais un fichier vide ou tronqué
+// (le registre, les lettres et les objectifs sont lus par toutes les sessions).
+async function writeAtomic($: any, path: string, text: string) {
+  const temp = `${path}.tmp-${S.sid.slice(0, 8) || 'x'}`
+  await $.fs.write(temp, text)
+  const moved = await $.process.run(['mv', '-f', temp, path])
+  if (moved.exitCode !== 0) throw new Error(`${path} : écriture refusée (${moved.stderr.trim()})`)
+}
+
 async function readJson($: any, path: string): Promise<any> {
   try {
     return (await $.fs.exists(path)) ? JSON.parse(await $.fs.read(path)) : undefined
@@ -238,7 +248,7 @@ async function readGoals($: any, role: Role): Promise<Goals> {
 
 async function writeGoals($: any, role: Role, goals: Goals) {
   goals.historique = goals.historique.slice(-GOALS_PAST_MAX)
-  await $.fs.write(goalPath(role), `${JSON.stringify(goals, null, 2)}\n`)
+  await writeAtomic($, goalPath(role), `${JSON.stringify(goals, null, 2)}\n`)
 }
 
 function goalLine(goal: Goal) {
@@ -605,7 +615,7 @@ async function writeEntry($: any, closedAt?: number) {
     ...waitingOf(),
     goal: shortTitle(S.fiche?.goals), isBackground: S.isBackground || undefined,
   }
-  await $.fs.write(entryPath(S.sid), JSON.stringify(entry))
+  await writeAtomic($, entryPath(S.sid), JSON.stringify(entry))
 }
 
 // Ce qu'on a lu de chaque fichier du registre, à sa date de modification : un
@@ -794,7 +804,7 @@ async function sendMail($: any, to: string, text: string, wake: Wake | undefined
   const refusal = isWaking && !isAliveNow ? await wakeRefusal($) : undefined
   const isWake = isWaking && !isAliveNow && !refusal
   const letter: Letter = { from: S.name ?? S.fiche?.name ?? S.sid.slice(0, 8), fromSid: S.sid, at: now, text, isWake, deferredWake: refusal ? wake : undefined }
-  await $.fs.write(`${dir}/${now}-${S.sid.slice(0, 8)}.json`, JSON.stringify(letter))
+  await writeAtomic($, `${dir}/${now}-${S.sid.slice(0, 8)}.json`, JSON.stringify(letter))
   if (isAliveNow) return `Remis à « ${who(target)} » (ouverte) : elle le lira à son prochain moment libre.`
   if (refusal) return `« ${who(target)} » est fermée et son réveil est remis à plus tard (${refusal}) : il partira seul dès que le poste repasse sous les seuils, une session à la fois. Le message l'attend d'ici là.`
   if (!isWaking) return `« ${who(target)} » est fermée : le message l'attend et sera lu à sa réouverture.`
@@ -849,11 +859,11 @@ async function wakeDeferred($: any, now: number) {
     const lastPath = `${S.base}/wake-at`
     const last = (await $.fs.exists(lastPath)) ? Number(await $.fs.read(lastPath)) : 0
     if (now - last < WAKE_GAP_MS) return
-    await $.fs.write(lastPath, String(now))
+    await writeAtomic($, lastPath, String(now))
     const { entry, paths, wake } = waiting[0]!
     for (const path of paths) {
       const letter: Letter | undefined = await readJson($, path)
-      if (letter) await $.fs.write(path, JSON.stringify({ ...letter, isWake: true, deferredWake: undefined }))
+      if (letter) await writeAtomic($, path, JSON.stringify({ ...letter, isWake: true, deferredWake: undefined }))
     }
     if (wake === 'fond') await wakeInBackground($, entry)
     else await reopen($, [entry])
@@ -949,20 +959,20 @@ async function syncGroup($: any) {
   if (fixed) {
     // Le groupe fixé l'emporte sur la fenêtre ; une fenêtre sans groupe le prend.
     S.group = fixed
-    if (S.term && !S.isOneShot && !(await readJson($, claimPath(S.term)))) await $.fs.write(claimPath(S.term), JSON.stringify({ group: S.group }))
+    if (S.term && !S.isOneShot && !(await readJson($, claimPath(S.term)))) await writeAtomic($, claimPath(S.term), JSON.stringify({ group: S.group }))
     return
   }
   if (!S.term || S.isOneShot) return
   const claim = await readJson($, claimPath(S.term))
   if (claim && 'group' in claim) S.group = claim.group ?? undefined
-  else if (S.group) await $.fs.write(claimPath(S.term), JSON.stringify({ group: S.group }))
+  else if (S.group) await writeAtomic($, claimPath(S.term), JSON.stringify({ group: S.group }))
 }
 
 // Un nom de groupe, ou undefined : la fenêtre (toutes ses sessions) n'a plus de groupe.
 async function setGroup($: any, group: string | undefined) {
   const fixed = fixedGroup()
   S.group = fixed ?? group
-  if (S.term) await $.fs.write(claimPath(S.term), JSON.stringify({ group: group ?? null }))
+  if (S.term) await writeAtomic($, claimPath(S.term), JSON.stringify({ group: group ?? null }))
   await writeEntry($)
   await showStatus($)
   if (fixed && group !== fixed) {
@@ -1194,7 +1204,7 @@ async function closeGroup($: any, isForced: boolean) {
     return `Refusé : au travail dans « ${S.group} » : ${busy.map(who).join(', ')}. /group close --force pour fermer quand même.`
   }
   for (const one of alive) {
-    await $.fs.write(entryPath(one.sid), JSON.stringify({ ...one, closedAt: now }))
+    await writeAtomic($, entryPath(one.sid), JSON.stringify({ ...one, closedAt: now }))
     if (one.term) await terminal($, 'close', one.term.place).catch(() => undefined)
   }
   await writeEntry($, now)
