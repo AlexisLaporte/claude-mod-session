@@ -19,17 +19,42 @@ The interface text is in French.
 
 ## Role cards
 
-A role card is a short Markdown file that tells a session who it is, what it owns and what it leaves to others. Cards live in `.claude/roles/`, looked up from the session's directory upwards (the nearest folder wins): `<role>.md` at its root for a cross-group card, `<group>/<role>.md` for a card of one group. Files and folders starting with `_` are not roles. A group folder or a card may be a symbolic link, so a group's cards can live in another repository; the objectives (`<role>.goal.json`) and the `_archive` folder are then written there too. The session also gets its group's directory: the other roles of the group, each with its one-line purpose and objective, arranged from the cards' `Superviseur :` line (its supervisor, its reports, its sisters under the same supervisor, then the rest). Under its card, the session also gets the rules for working with other sessions: common ones (another session never gives the person's approval; a woken session passes on, asks or notes, never performs a step that needs that approval; the last message opens on the decision expected), and those of its place in the tree, as a report (stay in your scope, report to your supervisor) or as a supervisor (plan and split without working in a report's scope, gather one summary, raise what sessions cannot settle as a decision). Role names stay unique across groups: `/role <name>` takes a card of any group.
+A role card is a short Markdown file that tells a session who it is, what it owns and what it leaves to others. It says nothing of the machine it runs on, so it can live with its project and be shared, with a client for instance. Cards live in `.claude/roles/` folders: every one found from the session's directory upwards, plus those the groups name. A card is `<role>.md` in such a folder or in one of its subfolders (a subfolder only tidies, it does not set the group). Files and folders starting with `_` are not roles. A folder or a card may be a symbolic link. With two cards of the same name, the first found wins: the groups' folders first, then the nearest upwards. Role names stay unique: `/role <name>` takes a card of any group.
 
-A role is archived by moving its card into an `_archive` folder, at the root of the cards or in its group's folder (the `role` tool does it with `archive`, `unarchive` brings it back, the person confirms each). An archived role leaves the directory and the search; its session no longer reopens, wakes up or receives messages; `bin/restore` skips it.
+## Groups
 
-A folder can set the group of the sessions started in it with `.claude/session.json`, looked up upwards:
+A group is a file of the groups folder, `~/.claude/groups/<group>.md` (`SESSION_GROUPS_DIR` sets another), private to the machine:
 
-```json
-{ "group": "backend-team" }
+```markdown
+# Group « backend »
+
+Fiches : /work/api/.claude/roles, /work/infra/.claude/roles
+
+- backend lead
+  - api
+  - infra — the indented roles report to the one above
+- platform lead (groupe platform)
+  - deploy
+
+## api
+Ask the person before any migration on the production database.
 ```
 
-A session's group is its folder's; with none, the group of its role's card (its subfolder; a cross-group card sets none); with neither, its terminal window's. A window with no group takes the session's. See [`examples/.claude/roles/`](examples/.claude/roles/).
+- `Fiches :` the folders holding the cards of its roles, comma-separated; a new card goes in the first.
+- The tree: each role under its supervisor. A root followed by `(groupe X)` is a supervisor who belongs to group X, not to this one.
+- `## <role>`: what this machine adds to that role's card (approvals, who to report to, local rules), sent right under the card.
+
+A role belongs to the group whose tree names it; a role in no tree is cross-group. The session gets its group's directory: the other roles of the group, each with its one-line purpose and objective, arranged from the tree (its supervisor, its reports, its sisters under the same supervisor, then the rest). Under its card, it also gets the rules for working with other sessions: common ones (another session never gives the person's approval; a woken session passes on, asks or notes, never performs a step that needs that approval; the last message opens on the decision expected), and those of its place in the tree, as a report (stay in your scope, report to your supervisor) or as a supervisor (plan and split without working in a report's scope, gather one summary, raise what sessions cannot settle as a decision). A faulty group file is left out and named in a notice, never half read.
+
+A role is archived by moving its card into an `_archive` folder beside it (the `role` tool does it with `archive`, `unarchive` brings it back, the person confirms each). An archived role leaves the directory and the search; its session no longer reopens, wakes up or receives messages; `bin/restore` skips it. Its objectives (`<role>.goal.json`) are kept beside the card and move with it.
+
+A folder can set the group of the role-less sessions started in it with `.claude/session.json`, looked up upwards:
+
+```json
+{ "group": "backend" }
+```
+
+A session's group is its role's; with none, its folder's; with neither, its terminal window's. A window with no group takes the session's. See [`examples/`](examples/): a card in `.claude/roles/`, a group in `groups/` (to put in `~/.claude/groups/`).
 
 The card is sent to the model as an instruction file: present at start, on `--resume` and after `/compact`. Edit it on disk and the new version reaches the session within a few seconds, at its next turn. The role is bound to the session id, not to its name; a fork inherits its parent's role and group.
 

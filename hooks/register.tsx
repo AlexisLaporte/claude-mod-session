@@ -4,13 +4,14 @@ import type { Register } from 'claude-code'
 // Mod « session » : chaque session Claude Code a un nom, un rôle et un groupe,
 // attachés à son identifiant (ils survivent à la reprise et au résumé).
 // - Le nom : celui de /rename, par lequel les autres sessions la trouvent.
-// - Le rôle : sa fiche « .claude/roles/<rôle>.md » (transverse) ou
-//   « .claude/roles/<groupe>/<rôle>.md », le dossier cherché en remontant depuis
-//   son dossier, envoyée comme un fichier d'instructions et renvoyée quand elle
-//   change sur disque. /role propose les fiches de son groupe et les transverses.
-// - Le groupe : celui du dossier (« .claude/session.json », { "group": "<nom>" },
-//   cherché en remontant), sinon celui de la fiche de son rôle (son sous-dossier),
-//   sinon celui de sa fenêtre, nommée ; un onglet ouvert dedans le rejoint.
+// - Le rôle : sa fiche « <rôle>.md », dans un dossier « .claude/roles » (ceux
+//   trouvés en remontant depuis son dossier, et ceux que nomment les groupes),
+//   envoyée comme un fichier d'instructions et renvoyée quand elle change sur
+//   disque. /role propose les fiches de son groupe et les transverses.
+// - Le groupe : celui dont le fichier (~/.claude/groups/<groupe>.md) nomme son
+//   rôle, avec l'arbre de supervision et ce que le poste ajoute à chaque fiche ;
+//   sans rôle groupé, celui du dossier (« .claude/session.json », { "group": "<nom>" },
+//   cherché en remontant), sinon celui de sa fenêtre, nommée ; un onglet ouvert dedans le rejoint.
 // Le terminal n'est connu que par un adaptateur, un exécutable externe
 // (SESSION_TERMINAL, sinon terminals/kitty livré avec le mod) : il dit où tourne
 // la session et sait aller à un onglet, l'ouvrir ou le fermer. Sans lui, le mod
@@ -29,9 +30,10 @@ type Entry = {
   // Lancée en arrière-plan (claude --bg) : pas d'onglet, « claude attach » pour la voir.
   isBackground?: boolean
 }
-// group : le sous-dossier de la fiche ; '' pour une fiche transverse (à la racine).
+// group : le groupe dont le fichier nomme le rôle ; '' pour un rôle transverse.
 type Role = { name: string; group: string; path: string }
-type Fiche = Role & { text: string; mtimeMs: number; goals: Goals; goalMtimeMs: number }
+// extra : ce que le fichier de groupe ajoute à la fiche sur ce poste.
+type Fiche = Role & { text: string; mtimeMs: number; goals: Goals; goalMtimeMs: number; extra: string }
 // L'objectif du moment d'un rôle, à côté de sa fiche (« <rôle>.goal.json ») :
 // un ou deux actifs, posés par la personne ou par le superviseur du rôle, et
 // l'historique des derniers, en ajout seulement.
@@ -163,6 +165,129 @@ async function findRolesDir($: any): Promise<string> {
   return findUp($, '.claude/roles')
 }
 
+// Tous les « .claude/roles » en remontant depuis le dossier de la session, le plus proche d'abord.
+async function rolesDirsUp($: any): Promise<string[]> {
+  const found: string[] = []
+  let from = S.cwd
+  while (from) {
+    const here = await findUp($, '.claude/roles', from)
+    if (!here) break
+    found.push(here)
+    const parent = here.replace(/\/\.claude\/roles$/, '').replace(/\/[^/]*$/, '')
+    if (!parent || parent === from) break
+    from = parent
+  }
+  return found
+}
+
+// ---------- Groupes ----------
+// Un groupe est un fichier « <groupe>.md » du dossier des groupes (SESSION_GROUPS_DIR,
+// sinon ~/.claude/groups), propre au poste :
+// - « Fiches : » les dossiers des fiches de ses rôles, séparés par des virgules
+//   (une nouvelle fiche va dans le premier) ;
+// - l'arbre, une liste à puces indentée : chaque rôle sous son superviseur ; une
+//   racine suivie de « (groupe X) » est un superviseur membre d'un autre groupe ;
+// - sous un titre « ## <rôle> », ce que le poste ajoute à la fiche de ce rôle.
+type Group = { name: string; path: string; folders: string[]; members: string[]; parent: Map<string, string>; extra: Map<string, string> }
+let groupsDir = ''
+let groupCache: { signature: string; groups: Group[] } = { signature: '', groups: [] }
+
+function parseGroup(name: string, path: string, text: string): Group {
+  const group: Group = { name, path, folders: [], members: [], parent: new Map(), extra: new Map() }
+  const stack: { indent: number; name: string }[] = []
+  let section: string | undefined
+  const sections = new Map<string, string[]>()
+  for (const raw of text.split('\n')) {
+    const heading = /^##\s+(.+?)\s*$/.exec(raw)
+    if (heading) {
+      section = heading[1]!.replace(/^«\s*|\s*»$/g, '')
+      sections.set(key(section), [])
+      continue
+    }
+    if (section !== undefined) {
+      sections.get(key(section))!.push(raw)
+      continue
+    }
+    const folders = /^\s*Fiches\s*:\s*(.+)$/.exec(raw)
+    if (folders) {
+      group.folders = folders[1]!.split(',').map(one => one.trim().replace(/^~(?=\/)/, S.home)).filter(Boolean)
+      continue
+    }
+    const node = /^(\s*)[-*]\s+(.+?)\s*$/.exec(raw)
+    if (!node) continue
+    const indent = node[1]!.replace(/\t/g, '  ').length
+    const body = node[2]!.split(' — ')[0]!.trim()
+    const outside = /\s*\(groupe\s+[^)]+\)$/.exec(body)
+    const role = body.replace(/\s*\(groupe\s+[^)]+\)$/, '').replace(/^«\s*|\s*»$/g, '').normalize('NFC')
+    while (stack.length && stack.at(-1)!.indent >= indent) stack.pop()
+    const boss = stack.at(-1)
+    if (outside && boss) throw new Error(`${path} : « ${role} (groupe …) » doit être une racine de l'arbre.`)
+    if (!outside) {
+      if (group.members.some(one => key(one) === key(role))) throw new Error(`${path} : « ${role} » figure deux fois dans l'arbre.`)
+      group.members.push(role)
+      if (boss) group.parent.set(key(role), boss.name)
+    }
+    stack.push({ indent, name: role })
+  }
+  for (const [role, lines] of sections) {
+    const extra = lines.join('\n').trim()
+    if (extra) group.extra.set(role, extra)
+  }
+  return group
+}
+
+// Les groupes du poste, relus quand un fichier change. Un fichier fautif est
+// écarté et signalé (son erreur dit quoi corriger), jamais lu à moitié.
+async function loadGroups($: any): Promise<Group[]> {
+  if (!groupsDir || !(await $.fs.exists(groupsDir))) return []
+  const files: { name: string; path: string; mtimeMs: number }[] = []
+  for (const one of await $.fs.list(groupsDir)) {
+    if (!(await isFiche($, groupsDir, one))) continue
+    const path = `${groupsDir}/${one.name}`
+    files.push({ name: one.name.slice(0, -3).normalize('NFC'), path, mtimeMs: (await $.fs.stat(path)).mtimeMs })
+  }
+  const signature = files.map(one => `${one.path}:${one.mtimeMs}`).join('|')
+  if (signature === groupCache.signature) return groupCache.groups
+  const groups: Group[] = []
+  const errors: string[] = []
+  for (const one of files) {
+    try {
+      groups.push(parseGroup(one.name, one.path, await $.fs.read(one.path)))
+    } catch (err: any) {
+      errors.push(err?.message ?? String(err))
+    }
+  }
+  const owner = new Map<string, string>()
+  for (const group of groups) {
+    for (const role of group.members) {
+      const other = owner.get(key(role))
+      if (other) errors.push(`« ${role} » est dans deux groupes, « ${other} » et « ${group.name} » : il reste dans « ${other} ».`)
+      else owner.set(key(role), group.name)
+    }
+  }
+  if (errors.length) $.ui.toast(`session, groupes : ${errors.join(' ; ')}`)
+  groupCache = { signature, groups }
+  return groups
+}
+
+// Le groupe qui nomme ce rôle (le premier, si deux le nomment).
+async function groupOfRole($: any, name: string): Promise<Group | undefined> {
+  return (await loadGroups($)).find(one => one.members.some(member => key(member) === key(name)))
+}
+
+// Le superviseur d'un rôle : son parent dans l'arbre de son groupe.
+async function supervisorOf($: any, name: string | undefined): Promise<string | undefined> {
+  if (!name) return undefined
+  return (await groupOfRole($, name))?.parent.get(key(name))
+}
+
+// Les dossiers de fiches : ceux des groupes, puis ceux trouvés en remontant ;
+// à nom égal, la première fiche trouvée l'emporte.
+async function cardFolders($: any): Promise<string[]> {
+  const groups = await loadGroups($)
+  return [...new Set([...groups.flatMap(one => one.folders), ...(await rolesDirsUp($))])]
+}
+
 // Le groupe fixé par le dossier : « groupe » du premier .claude/session.json en remontant.
 async function findDirGroup($: any, from: string = S.cwd): Promise<string | undefined> {
   const path = await findUp($, DIR_CONFIG, from)
@@ -190,23 +315,46 @@ function isGroupDir(one: any) {
   return !one.name.startsWith('_') && !one.name.startsWith('.')
 }
 
-// Les fiches : à la racine (transverses), et un niveau de sous-dossiers, un par
-// groupe. Les fichiers et dossiers « _… » ne sont pas des rôles.
-async function roles($: any): Promise<Role[]> {
-  if (!S.rolesDir || !(await $.fs.exists(S.rolesDir))) return []
-  const found: Role[] = []
-  for (const one of await $.fs.list(S.rolesDir)) {
-    if (await isFiche($, S.rolesDir, one)) found.push({ name: one.name.slice(0, -3).normalize('NFC'), group: '', path: `${S.rolesDir}/${one.name}` })
-    if (!isGroupDir(one) || (await kindOf($, S.rolesDir, one)) !== 'dir') continue
-    for (const inner of await $.fs.list(`${S.rolesDir}/${one.name}`)) {
-      if (await isFiche($, `${S.rolesDir}/${one.name}`, inner)) found.push({ name: inner.name.slice(0, -3).normalize('NFC'), group: one.name.normalize('NFC'), path: `${S.rolesDir}/${one.name}/${inner.name}` })
+// Les dossiers où chercher des fiches : chaque dossier de fiches et ses
+// sous-dossiers (un rangement, sans effet sur le groupe). « _… » n'en est pas.
+async function cardDirs($: any, withArchive: boolean): Promise<string[]> {
+  const dirs: string[] = []
+  for (const folder of await cardFolders($)) {
+    if (!(await $.fs.exists(folder))) continue
+    const inside = [folder]
+    for (const one of await $.fs.list(folder)) {
+      if (isGroupDir(one) && (await kindOf($, folder, one)) === 'dir') inside.push(`${folder}/${one.name}`)
+    }
+    for (const dir of inside) {
+      if (!withArchive) dirs.push(dir)
+      else if (await $.fs.exists(`${dir}/${ARCHIVE_DIR}`)) dirs.push(`${dir}/${ARCHIVE_DIR}`)
     }
   }
-  return found.sort((a, b) => a.name.localeCompare(b.name, 'fr'))
+  return dirs
+}
+
+async function cardsIn($: any, dirs: string[]): Promise<Role[]> {
+  const groups = await loadGroups($)
+  const found = new Map<string, Role>()
+  for (const dir of dirs) {
+    for (const one of await $.fs.list(dir)) {
+      if (!(await isFiche($, dir, one))) continue
+      const name = one.name.slice(0, -3).normalize('NFC')
+      if (found.has(key(name))) continue
+      const group = groups.find(g => g.members.some(member => key(member) === key(name)))?.name ?? ''
+      found.set(key(name), { name, group, path: `${dir}/${one.name}` })
+    }
+  }
+  return [...found.values()].sort((a, b) => a.name.localeCompare(b.name, 'fr'))
+}
+
+// Les fiches des rôles ; leur groupe vient des fichiers de groupe.
+async function roles($: any): Promise<Role[]> {
+  return cardsIn($, await cardDirs($, false))
 }
 
 // Le groupe dont /role montre les fiches : celui de la session, sinon celui du
-// dossier, s'il a un sous-dossier de fiches ; undefined sinon (tout est montré).
+// dossier, si des rôles en sont ; undefined sinon (tout est montré).
 function focusGroup(all: Role[]): string | undefined {
   for (const wanted of [S.group, S.dirGroup]) {
     const found = wanted && all.find(one => one.group && key(one.group) === key(wanted))
@@ -235,7 +383,8 @@ async function readFiche($: any, name: string | undefined): Promise<Fiche | null
   const { mtimeMs } = await $.fs.stat(role.path)
   const goalFile = goalPath(role)
   const goalMtimeMs = (await $.fs.exists(goalFile)) ? (await $.fs.stat(goalFile)).mtimeMs : 0
-  return { ...role, text: await $.fs.read(role.path), mtimeMs, goals: await readGoals($, role), goalMtimeMs }
+  const extra = (await groupOfRole($, role.name))?.extra.get(key(role.name)) ?? ''
+  return { ...role, text: await $.fs.read(role.path), mtimeMs, goals: await readGoals($, role), goalMtimeMs, extra }
 }
 
 // ---------- Objectif du moment ----------
@@ -281,12 +430,6 @@ function shortTitle(goals: Goals | undefined) {
   return first.length > 40 ? `${first.slice(0, 39)}…` : first
 }
 
-// Le superviseur d'un rôle : le premier nom entre guillemets de sa ligne « Superviseur : ».
-function supervisorOf(text: string) {
-  const line = text.split('\n').find(one => /^Superviseur\s*:/.test(one.trim()))
-  return line ? /«\s*([^»]+?)\s*»/.exec(line)?.[1] : undefined
-}
-
 function today() {
   return new Date().toISOString().slice(0, 10)
 }
@@ -295,7 +438,7 @@ function today() {
 // sinon la personne, à qui la question est posée dans cette session.
 async function authorFor($: any, target: Role, gesture: string): Promise<string> {
   const mine = S.fiche?.name
-  const boss = supervisorOf(await $.fs.read(target.path))
+  const boss = await supervisorOf($, target.name)
   if (mine && boss && key(boss) === key(mine) && key(target.name) !== key(mine)) return mine
   const answer = await $.ui.ask(`${gesture} pour le rôle « ${target.name} » : d'accord ?`, { options: ['Oui', 'Non'], header: 'Objectif' }).catch(() => 'Non')
   if (answer !== 'Oui') throw new Error('La personne a refusé : rien n\'est changé.')
@@ -395,15 +538,15 @@ async function buildDirectory($: any): Promise<{ directory: Directory | null; re
   const mine = all.filter(one => one.group === group && one.path !== S.fiche?.path)
   if (!mine.length) return { directory: null, reports: 0 }
   // Le superviseur de la session, même hors du groupe (transverse, autre groupe).
-  const bossName = S.fiche ? supervisorOf(S.fiche.text) : undefined
+  const bossName = await supervisorOf($, S.fiche?.name)
   const boss = bossName ? all.find(one => key(one.name) === key(bossName) && one.path !== S.fiche?.path) : undefined
   const listed = boss && !mine.includes(boss) ? [...mine, boss] : mine
-  const stamps: string[] = [`${S.fiche?.path}:${S.fiche?.mtimeMs}`]
+  const stamps: string[] = [`${S.fiche?.path}:${S.fiche?.mtimeMs}`, groupCache.signature]
   const bossOf = new Map<Role, string | undefined>()
   for (const one of listed) {
     const goal = goalPath(one)
     stamps.push(`${one.path}:${(await $.fs.stat(one.path)).mtimeMs}:${(await $.fs.exists(goal)) ? (await $.fs.stat(goal)).mtimeMs : 0}`)
-    bossOf.set(one, supervisorOf(await $.fs.read(one.path).catch(() => '')))
+    bossOf.set(one, await supervisorOf($, one.name))
   }
   const isUnder = (one: Role, name: string | undefined) => !!name && key(bossOf.get(one) ?? '') === key(name)
   const reports = mine.filter(one => one !== boss && isUnder(one, S.fiche?.name))
@@ -415,15 +558,15 @@ async function buildDirectory($: any): Promise<{ directory: Directory | null; re
   for (const [title, list] of sections) if (list.length) body.push(`## ${title}\n${(await directoryLines($, list, false)).join('\n')}`)
   const others = all.length - listed.length - (S.fiche ? 1 : 0)
   const text = `# Annuaire des rôles du groupe « ${group} »\n` +
-    `(les autres sessions de ton groupe, par leur rôle, rangées d'après la ligne « Superviseur : » des fiches ; écris-leur avec l'outil ${WRITE_TOOL}. ` +
+    `(les autres sessions de ton groupe, par leur rôle, rangées d'après l'arbre du groupe ; écris-leur avec l'outil ${WRITE_TOOL}. ` +
     `Leur état et les ${others} autres rôles : outil ${ROLE_TOOL}, paramètre « search » ; une fiche entière : paramètre « read ».)\n\n` +
     body.join('\n\n')
-  return { directory: { path: `${S.rolesDir}/${group}/_DIRECTORY.md`, text, signature: stamps.join('|') }, reports: reports.length }
+  return { directory: { path: `${groupsDir}/${group}/_DIRECTORY.md`, text, signature: stamps.join('|') }, reports: reports.length }
 }
 
 // Les règles du travail entre sessions, injectées sous la fiche : communes, puis
-// celles d'exécutant (la fiche nomme un superviseur) et de superviseur (des fiches
-// la nomment), d'après sa place dans l'arbre.
+// celles d'exécutant (un superviseur au-dessus dans l'arbre) et de superviseur
+// (des rôles en dessous).
 let team = ''
 
 function teamRules(boss: string | undefined, reports: number): string {
@@ -448,7 +591,7 @@ function teamRules(boss: string | undefined, reports: number): string {
 // Recalcule l'annuaire et les règles d'équipe ; s'ils ont changé, les redemande au moteur.
 async function refreshDirectory($: any) {
   const { directory: next, reports } = await buildDirectory($)
-  const rules = S.fiche ? teamRules(supervisorOf(S.fiche.text), reports) : ''
+  const rules = S.fiche ? teamRules(await supervisorOf($, S.fiche.name), reports) : ''
   if (next?.signature === directory?.signature && next?.path === directory?.path && rules === team) return
   directory = next
   team = rules
@@ -473,27 +616,14 @@ async function searchRoles($: any, wanted: string): Promise<string> {
 }
 
 // ---------- Rôles archivés ----------
-// Une fiche archivée vit dans un dossier « _archive », à la racine des fiches
-// ou dans celui de son groupe : hors des rôles, de l'annuaire et de la recherche,
+// Une fiche archivée vit dans un dossier « _archive », à côté de là où elle
+// était : hors des rôles, de l'annuaire et de la recherche,
 // et sa session ne s'ouvre plus, ne se réveille plus, ne reçoit plus de messages.
 
 const ARCHIVE_DIR = '_archive'
 
 async function archivedRoles($: any): Promise<Role[]> {
-  if (!S.rolesDir || !(await $.fs.exists(S.rolesDir))) return []
-  const found: Role[] = []
-  const scan = async (dir: string, group: string) => {
-    const archive = `${dir}/${ARCHIVE_DIR}`
-    if (!(await $.fs.exists(archive))) return
-    for (const one of await $.fs.list(archive)) {
-      if (await isFiche($, archive, one)) found.push({ name: one.name.slice(0, -3).normalize('NFC'), group, path: `${archive}/${one.name}` })
-    }
-  }
-  await scan(S.rolesDir, '')
-  for (const one of await $.fs.list(S.rolesDir)) {
-    if (isGroupDir(one) && (await kindOf($, S.rolesDir, one)) === 'dir') await scan(`${S.rolesDir}/${one.name}`, one.name.normalize('NFC'))
-  }
-  return found
+  return cardsIn($, await cardDirs($, true))
 }
 
 async function archivedNamed($: any, name: string | undefined): Promise<Role | undefined> {
@@ -520,8 +650,8 @@ async function archiveRole($: any, name: string, isArchiving: boolean): Promise<
     : `Désarchiver le rôle « ${role.name} » ?`
   const answer = await $.ui.ask(question, { options: ['Oui', 'Non'], header: 'Archive' }).catch(() => 'Non')
   if (answer !== 'Oui') throw new Error('La personne a refusé : rien n\'est changé.')
-  const home = role.group ? `${S.rolesDir}/${role.group}` : S.rolesDir
-  const target = isArchiving ? `${home}/${ARCHIVE_DIR}` : home
+  const home = role.path.replace(/\/[^/]*$/, '')
+  const target = isArchiving ? `${home}/${ARCHIVE_DIR}` : home.replace(new RegExp(`/${ARCHIVE_DIR}$`), '')
   const made = await $.process.run(['mkdir', '-p', target])
   if (made.exitCode !== 0) throw new Error(`Dossier ${target} : ${made.stderr.trim()}`)
   const fileName = role.path.split('/').at(-1)!
@@ -548,7 +678,12 @@ function roleLabel(role: Role) {
 
 function ficheText() {
   return `# Fiche de rôle de la session « ${S.fiche!.name} »\n` +
-    `(source : ${S.fiche!.path} ; garde ce rôle, même après un résumé de contexte)\n\n${S.fiche!.text}${goalsText(S.fiche!.goals)}${team}`
+    `(source : ${S.fiche!.path} ; garde ce rôle, même après un résumé de contexte)\n\n${S.fiche!.text}${extraText(S.fiche!)}${goalsText(S.fiche!.goals)}${team}`
+}
+
+// Ce que le fichier de groupe ajoute à la fiche sur ce poste.
+function extraText(fiche: Fiche) {
+  return fiche.extra ? `\n\n## Sur ce poste (groupe « ${fiche.group} »)\n${fiche.extra}` : ''
 }
 
 // Relit la fiche du rôle ; si elle a changé, la redemande au moteur.
@@ -561,7 +696,8 @@ async function refreshFiche($: any) {
     $.ui.toast(`Fiche « ${made} » créée : rôle pris.`)
   }
   const next = await readFiche($, S.role)
-  const isChanged = next?.path !== S.fiche?.path || next?.mtimeMs !== S.fiche?.mtimeMs || next?.goalMtimeMs !== S.fiche?.goalMtimeMs
+  const isChanged = next?.path !== S.fiche?.path || next?.mtimeMs !== S.fiche?.mtimeMs || next?.goalMtimeMs !== S.fiche?.goalMtimeMs ||
+    next?.extra !== S.fiche?.extra || next?.group !== S.fiche?.group
   S.fiche = next
   if (isChanged) $.ui.invalidate('prompt.context')
 }
@@ -590,19 +726,22 @@ function examplesText(list: Role[]) {
   return list.length ? ` et en imitant la forme de ${list.map(one => one.path).join(' et ')}` : ''
 }
 
-// Fait rédiger la fiche par la session, avec la personne, d'après le gabarit du
-// dossier : dans le sous-dossier du groupe de la session s'il en a un.
+// Fait rédiger la fiche par la session, avec la personne, d'après le gabarit :
+// dans le premier dossier de fiches du groupe de la session, sinon dans le
+// « .claude/roles » le plus proche, sinon dans celui du dossier de la session.
 async function createRole($: any, name: string) {
-  const root = S.rolesDir || `${await $.session.root()}/.claude/roles`
-  const group = focusGroup(await roles($)) ?? S.dirGroup
-  const dir = group ? `${root}/${group}` : root
+  const groupName = focusGroup(await roles($)) ?? S.dirGroup ?? S.group
+  const group = groupName ? (await loadGroups($)).find(one => key(one.name) === key(groupName)) : undefined
+  const dir = group?.folders[0] || S.rolesDir || `${S.cwd}/.claude/roles`
   S.creating = name
-  const template = (await $.fs.exists(`${dir}/_TEMPLATE.md`)) ? `${dir}/_TEMPLATE.md` : `${root}/_TEMPLATE.md`
-  const model = (await $.fs.exists(template)) ? `le gabarit ${template}` : 'un gabarit court (rôle en une phrase, périmètre, hors périmètre, superviseur, gestes qui demandent mon accord direct)'
+  let template: string | undefined
+  for (const one of [`${dir}/_TEMPLATE.md`, S.rolesDir && `${S.rolesDir}/_TEMPLATE.md`]) if (!template && one && (await $.fs.exists(one))) template = one
+  const model = template ? `le gabarit ${template}` : 'un gabarit court (rôle en une phrase, périmètre, hors périmètre, gestes qui demandent mon accord direct)'
+  const tree = group ? ` Ajoute aussi la ligne « - ${name} » dans l'arbre de ${group.path}, sous son superviseur (indentée sous lui).` : ''
   await $.prompt.submit({
-    text: `Rédige avec moi la fiche de rôle « ${name} » de cette session, d'après ${model}${examplesText(examplesFor(await roles($), name, group))}. ` +
+    text: `Rédige avec moi la fiche de rôle « ${name} » de cette session, d'après ${model}${examplesText(examplesFor(await roles($), name, groupName))}. ` +
       `Pose-moi d'abord tes questions (rôle, périmètre, hors périmètre, superviseur, accords), puis montre-moi le texte. ` +
-      `Après mon accord seulement, écris-le dans « ${dir}/${name}.md » : le mod session donne alors ce rôle à la session tout seul.`,
+      `Après mon accord seulement, écris-le dans « ${dir}/${name}.md » : le mod session donne alors ce rôle à la session tout seul.${tree}`,
   })
 }
 
@@ -1005,17 +1144,17 @@ async function loadIdentity($: any, isAdopted = false) {
   S.role = S.role ?? (await findRole($, S.name))?.name
 }
 
-// Le groupe que la session ne tient pas de sa fenêtre : celui de son dossier,
-// sinon celui de la fiche de son rôle (une fiche transverse n'en fixe pas).
+// Le groupe que la session ne tient pas de sa fenêtre : celui de son rôle (le
+// fichier de groupe qui le nomme), sinon celui de son dossier.
 function fixedGroup(): string | undefined {
-  return S.dirGroup ?? (S.fiche?.group || undefined)
+  return (S.fiche?.group || undefined) ?? S.dirGroup
 }
 
 function fixedBy() {
-  return S.dirGroup ? `son dossier (${DIR_CONFIG})` : 'la fiche de son rôle'
+  return S.fiche?.group ? `son rôle (${groupsDir}/${S.fiche.group}.md)` : `son dossier (${DIR_CONFIG})`
 }
 
-// Le groupe fixé (dossier, sinon fiche) l'emporte ; sinon la fenêtre nommée ; une
+// Le groupe fixé (rôle, sinon dossier) l'emporte ; sinon la fenêtre nommée ; une
 // session d'un groupe dans une fenêtre sans nom (rouverte) lui donne son groupe.
 async function syncGroup($: any) {
   const fixed = fixedGroup()
@@ -1200,15 +1339,12 @@ async function reopen($: any, asked: Entry[]): Promise<string> {
   return (await reopenTabs($, list)) + note
 }
 
-// Le groupe d'une session inscrite : celui de son dossier, sinon celui de la
-// fiche de son rôle, l'emportent sur celui qu'elle avait à sa fermeture, qui
-// peut dater d'avant ces réglages ou venir de la fenêtre où elle tournait.
+// Le groupe d'une session inscrite : celui de son rôle, sinon celui de son
+// dossier, l'emportent sur celui qu'elle avait à sa fermeture, qui peut dater
+// d'avant ces réglages ou venir de la fenêtre où elle tournait.
 async function groupOf($: any, entry: Entry): Promise<string | undefined> {
-  const byDir = await findDirGroup($, entry.cwd)
-  if (byDir) return byDir
-  const isSameRoles = !entry.rolesDir || entry.rolesDir === S.rolesDir
-  const groups = new Set(isSameRoles && entry.role ? (await roles($)).filter(one => one.group && key(one.name) === key(entry.role!)).map(one => one.group) : [])
-  return groups.size === 1 ? [...groups][0] : entry.group
+  const byRole = entry.role ? (await groupOfRole($, entry.role))?.name : undefined
+  return byRole ?? (await findDirGroup($, entry.cwd)) ?? entry.group
 }
 
 async function reopenTabs($: any, list: Entry[]): Promise<string> {
@@ -1529,6 +1665,7 @@ export const register: Register = on => {
     S.transcript = (await $.session.info()).transcriptPath ?? ''
     S.rolesDir = await findRolesDir($)
     S.dirGroup = await findDirGroup($)
+    groupsDir = ((await $.env.get('SESSION_GROUPS_DIR')) || `${S.home}/.claude/groups`).replace(/\/$/, '')
     // La ligne d'état est dessinée (StatusLine) : celle d'une version précédente s'efface.
     $.ui.status(undefined)
     const args = await launchArgs($)

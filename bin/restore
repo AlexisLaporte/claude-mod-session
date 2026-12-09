@@ -15,6 +15,7 @@ groupe, les onglets dans leur ordre, par l'adaptateur de terminal du mod.
 Lancé à l'ouverture de la session de bureau (fichier autostart, voir README).
 """
 import json
+import re
 import os
 import shlex
 import subprocess
@@ -48,36 +49,66 @@ def dir_group(cwd):
     return None
 
 
-def roles_dir(entry):
-    """Le dossier des fiches de la session : celui inscrit, sinon le premier .claude/roles en remontant."""
-    if entry.get("rolesDir"):
-        return Path(entry["rolesDir"])
-    for folder in [Path(entry["cwd"]), *Path(entry["cwd"]).parents]:
-        if (folder / ".claude/roles").is_dir():
-            return folder / ".claude/roles"
+def groups_dir():
+    """Le dossier des groupes : SESSION_GROUPS_DIR, sinon ~/.claude/groups."""
+    return Path(os.environ.get("SESSION_GROUPS_DIR") or Path.home() / ".claude/groups")
+
+
+def read_groups():
+    """Chaque groupe : son nom, ses dossiers de fiches et ses membres (les rôles de
+    son arbre, hors racines « (groupe X) », membres d'un autre groupe)."""
+    groups = []
+    folder = groups_dir()
+    if not folder.is_dir():
+        return groups
+    for file in sorted(folder.glob("*.md")):
+        if file.name.startswith("_"):
+            continue
+        folders, members = [], []
+        for line in file.read_text().splitlines():
+            if line.startswith("## "):
+                break
+            stripped = line.strip()
+            if stripped.startswith("Fiches") and ":" in stripped:
+                folders = [Path(one.strip()).expanduser() for one in stripped.split(":", 1)[1].split(",") if one.strip()]
+            elif stripped[:2] in ("- ", "* "):
+                name = stripped[2:].split(" — ")[0].strip()
+                if not re.search(r"\(groupe\s+[^)]+\)$", name):
+                    members.append(name.strip("« »"))
+        groups.append({"name": file.stem, "folders": folders, "members": members})
+    return groups
+
+
+def role_group(role, groups):
+    """Le groupe dont l'arbre nomme ce rôle ; None sinon."""
+    if not role:
+        return None
+    for group in groups:
+        if any(one.casefold() == role.casefold() for one in group["members"]):
+            return group["name"]
     return None
 
 
-def card_group(entry):
-    """Le groupe de la fiche du rôle (son sous-dossier), s'il est unique ; None sinon."""
-    roles, role = roles_dir(entry), entry.get("role")
-    if not roles or not role:
-        return None
-    groups = {card.parent.name for card in roles.glob(f"*/{role}.md") if not card.parent.name.startswith(("_", "."))}
-    return groups.pop() if len(groups) == 1 else None
+def card_folders(entry, groups):
+    """Les dossiers de fiches : ceux des groupes, puis les .claude/roles en remontant."""
+    found = [folder for group in groups for folder in group["folders"]]
+    for folder in [Path(entry["cwd"]), *Path(entry["cwd"]).parents]:
+        if (folder / ".claude/roles").is_dir():
+            found.append(folder / ".claude/roles")
+    return found
 
 
-def is_archived(entry):
+def is_archived(entry, groups):
     """Le rôle (ou, sans rôle, le nom) a sa fiche dans un dossier « _archive »."""
     name = entry.get("role") or entry.get("name")
     if not name:
         return False
-    for folder in [Path(entry["cwd"]), *Path(entry["cwd"]).parents]:
-        roles = folder / ".claude/roles"
-        if roles.is_dir():
-            return any(roles.glob(f"_archive/{name}.md")) or any(roles.glob(f"*/_archive/{name}.md"))
-    return False
+    return any(any(folder.glob(f"_archive/{name}.md")) or any(folder.glob(f"*/_archive/{name}.md"))
+               for folder in card_folders(entry, groups) if folder.is_dir())
 
+
+
+GROUPS = read_groups()
 
 def lost_at_shutdown():
     """Les sessions perdues à l'arrêt, et les fiches du registre illisibles (une
@@ -98,7 +129,7 @@ def lost_at_shutdown():
     if not lost:
         return [], unreadable
     shutdown_ms = max(one["at"] for one in lost)
-    return [one for one in lost if one["at"] >= shutdown_ms - WINDOW_S * 1000 and not is_archived(one)], unreadable
+    return [one for one in lost if one["at"] >= shutdown_ms - WINDOW_S * 1000 and not is_archived(one, GROUPS)], unreadable
 
 
 def report_unreadable(files):
@@ -110,7 +141,7 @@ def report_unreadable(files):
 def by_group(entries):
     groups = {}
     for one in entries:
-        group = dir_group(one["cwd"]) or card_group(one) or one.get("group")
+        group = role_group(one.get("role"), GROUPS) or dir_group(one["cwd"]) or one.get("group")
         groups.setdefault(group, []).append(one)
     for list_ in groups.values():
         list_.sort(key=lambda one: (one.get("term") or {}).get("order", 99))
