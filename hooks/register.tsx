@@ -707,7 +707,6 @@ async function setRole($: any, role: string) {
   S.renameAt = undefined
   S.fiche = await readFiche($, role)
   await writeEntry($)
-  await showStatus($)
   $.ui.invalidate('prompt.context')
 }
 
@@ -1178,7 +1177,6 @@ async function setGroup($: any, group: string | undefined) {
   S.group = fixed ?? group
   if (S.term) await writeAtomic($, claimPath(S.term), JSON.stringify({ group: group ?? null }))
   await writeEntry($)
-  await showStatus($)
   if (fixed && group !== fixed) {
     return `${S.term ? `Fenêtre mise dans ${group ? `« ${group} »` : 'aucun groupe'}` : 'Rien de changé'} ; cette session reste dans « ${fixed} », fixé par ${fixedBy()}.`
   }
@@ -1195,49 +1193,6 @@ async function setName($: any, name: string) {
   S.renameAt = undefined
   S.name = clean
   await writeEntry($)
-}
-
-// Ce que la ligne d'état montre ; recalculé à chaque battement, redessiné s'il change.
-// background : les sessions en arrière-plan qui attendent une réponse ; sans
-// onglet, personne ne les verrait.
-type Status = { role?: string; goal?: string; warn?: string; group?: string; asking: number; background: number; done: number }
-let status: Status = { asking: 0, background: 0, done: 0 }
-
-async function showStatus($: any) {
-  const others = (await waitingList($)).filter(one => one.sid !== S.sid)
-  const questions = others.filter(one => one.waiting === 'question')
-  const background = questions.filter(one => one.isBackground).length
-  const next: Status = { group: S.group, asking: questions.length - background, background, done: others.length - questions.length }
-  if (S.fiche) {
-    next.role = S.fiche.name
-    next.goal = shortTitle(S.fiche.goals)
-    const twin = await twinOf($, S.fiche.name)
-    if (twin) next.warn = `aussi tenu par « ${who(twin)} »`
-  } else if (S.role) next.warn = `rôle « ${S.role} » : fiche introuvable`
-  else if (S.rolesDir) next.warn = 'pas de rôle : /role'
-  if (JSON.stringify(next) === JSON.stringify(status)) return
-  status = next
-  $.ui.invalidate('ui.render')
-}
-
-// La ligne de la session sous l'invite : rôle, groupe, sessions qui attendent.
-function statusRow($: any, e: any) {
-  const { Box, Text } = $.ui.resolve(e)
-  const items: any[] = []
-  if (status.role) items.push(<Text key="role"><Text dimColor>rôle </Text><Text bold>{status.role}</Text></Text>)
-  if (status.goal) items.push(<Text key="goal"><Text dimColor>objectif </Text>{status.goal}</Text>)
-  if (status.warn) items.push(<Text key="warn" color="warning">⚠ {status.warn}</Text>)
-  if (status.group) items.push(<Text key="group"><Text dimColor>groupe </Text>{status.group}</Text>)
-  if (status.asking) items.push(<Text key="ask" color="warning">⏳ {status.asking} question{status.asking > 1 ? 's' : ''} pour toi</Text>)
-  if (status.background) items.push(<Text key="bg" color="warning">⏸ {status.background} en arrière-plan bloquée{status.background > 1 ? 's' : ''}</Text>)
-  if (status.done) items.push(<Text key="done" dimColor>✓ {status.done} tour{status.done > 1 ? 's' : ''} fini{status.done > 1 ? 's' : ''} à lire</Text>)
-  if (status.asking || status.background || status.done) items.push(<Text key="go" dimColor>/next</Text>)
-  if (!items.length) return null
-  return (
-    <Box key="session" flexDirection="row" gap={2}>
-      {items}
-    </Box>
-  )
 }
 
 // /resume dans une session ouverte change son identifiant sans relancer
@@ -1279,7 +1234,6 @@ async function tick($: any) {
   await syncGroup($)
   await refreshDirectory($)
   await writeEntry($)
-  await showStatus($)
   await deliverMail($)
   await sleepIfWokenIdle($, now)
   await wakeDeferred($, now)
@@ -1668,8 +1622,6 @@ export const register: Register = on => {
     S.rolesDir = await findRolesDir($)
     S.dirGroup = await findDirGroup($)
     groupsDir = ((await $.env.get('SESSION_GROUPS_DIR')) || `${S.home}/.claude/groups`).replace(/\/$/, '')
-    // La ligne d'état est dessinée (StatusLine) : celle d'une version précédente s'efface.
-    $.ui.status(undefined)
     const args = await launchArgs($)
     S.isOneShot = args.includes('-p') || args.includes('--print')
     S.isBackground = (await $.env.get('CLAUDE_CODE_SESSION_KIND')) === 'bg'
@@ -1854,19 +1806,6 @@ export const register: Register = on => {
     const isShutdown = e.reason === 'other' && (await isStopping($))
     await writeEntry($, isShutdown ? undefined : await $.clock.now()).catch(() => undefined)
     return next(e)
-  })
-
-  on('ui.render', { component: 'StatusLine' }, async ($, e, next) => {
-    const row = statusRow($, e)
-    if (!row) return next(e)
-    const { Box } = $.ui.resolve(e)
-    if (!e.props.text) return row
-    return (
-      <Box flexDirection="column">
-        {await next(e)}
-        {row}
-      </Box>
-    )
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
