@@ -962,9 +962,13 @@ async function findTarget($: any, to: string): Promise<Entry> {
   const byName = all.filter(one => one.name && key(one.name) === wanted)
   const bySid = asked.length >= 8 ? all.filter(one => one.sid.startsWith(asked)) : []
   const byRole = all.filter(one => one.role && key(one.role) === wanted)
-  const found = byName.length ? byName : bySid.length ? bySid : byRole
+  // Un nom ou un rôle : une session ouverte d'abord (une session renommée garde
+  // son rôle, et une ancienne perdue peut garder le nom), puis le nom exact, puis la plus récente.
+  const found = bySid.length ? bySid : [...new Set([...byName, ...byRole])]
   if (!found.length) throw new Error(`Aucune session nommée « ${asked} » (ni de ce rôle). /sessions pour les voir.`)
-  return found.sort((a, b) => b.at - a.at)[0]!
+  const now = await $.clock.now()
+  const rank = (one: Entry) => (isAlive(one, now) ? 2 : 0) + (byName.includes(one) ? 1 : 0)
+  return found.sort((a, b) => rank(b) - rank(a) || b.at - a.at)[0]!
 }
 
 // Réveiller une session fermée : dans un onglet de la fenêtre de son groupe, ou
