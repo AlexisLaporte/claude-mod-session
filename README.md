@@ -8,6 +8,7 @@ The interface text is in French.
 
 - `/me` shows this session's name, role and group, and lets you change them.
 - `/sessions` lists every session of the machine, open or closed: filter, jump to its tab, or reopen it.
+- A line under the prompt shows the session's role and group, with a warning when its card is missing or another live session holds the same role.
 - `/next` brings forward the next session waiting for you: questions first, then the oldest finished turn (a background session opens in a tab through `claude attach`). A session waits on you when Claude Code notifies a permission prompt or a question, or while it puts a question or a plan to you.
 - `/role <name>` gives the session a role card and renames the session to it. `/role` alone shows the role in place; with no role, it opens a picker limited to the session's group and the cross-group cards (a button shows every group). A name with no card offers to write the card with the session, from the folder's `_TEMPLATE.md` template, in the group's subfolder.
 - `/group <name>` names the terminal window; every session in it joins the group. `/group open <name>` reopens the closed members of a group, `/group close` closes its tabs (refused while a member is working, unless `--force`), `/group -` leaves the group.

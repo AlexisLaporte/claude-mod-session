@@ -590,6 +590,7 @@ async function setRole($: any, role: string) {
   S.renameAt = undefined
   S.fiche = await readFiche($, role)
   await writeEntry($)
+  await showStatus($)
   $.ui.invalidate('prompt.context')
 }
 
@@ -1060,6 +1061,7 @@ async function setGroup($: any, group: string | undefined) {
   S.group = fixed ?? group
   if (S.term) await writeAtomic($, claimPath(S.term), JSON.stringify({ group: group ?? null }))
   await writeEntry($)
+  await showStatus($)
   if (fixed && group !== fixed) {
     return `${S.term ? `Fenêtre mise dans ${group ? `« ${group} »` : 'aucun groupe'}` : 'Rien de changé'} ; cette session reste dans « ${fixed} », fixé par ${fixedBy()}.`
   }
@@ -1076,6 +1078,38 @@ async function setName($: any, name: string) {
   S.renameAt = undefined
   S.name = clean
   await writeEntry($)
+}
+
+// La ligne sous l'invite : le rôle et le groupe de la session, et une alerte
+// (fiche introuvable, rôle tenu par une autre session). Les sessions qui
+// attendent la personne sont signalées par les titres d'onglets du terminal.
+type Status = { role?: string; group?: string; warn?: string }
+let status: Status = {}
+
+async function showStatus($: any) {
+  const next: Status = { group: S.group }
+  if (S.fiche) {
+    next.role = S.fiche.name
+    const twin = await twinOf($, S.fiche.name)
+    if (twin) next.warn = `aussi tenu par « ${who(twin)} »`
+  } else if (S.role) next.warn = `rôle « ${S.role} » : fiche introuvable`
+  if (JSON.stringify(next) === JSON.stringify(status)) return
+  status = next
+  $.ui.invalidate('ui.render')
+}
+
+function statusRow($: any, e: any) {
+  const { Box, Text } = $.ui.resolve(e)
+  const items: any[] = []
+  if (status.role) items.push(<Text key="role"><Text dimColor>rôle </Text><Text bold>{status.role}</Text></Text>)
+  if (status.group) items.push(<Text key="group"><Text dimColor>groupe </Text>{status.group}</Text>)
+  if (status.warn) items.push(<Text key="warn" color="warning">⚠ {status.warn}</Text>)
+  if (!items.length) return null
+  return (
+    <Box key="session" flexDirection="row" gap={2}>
+      {items}
+    </Box>
+  )
 }
 
 // /resume dans une session ouverte change son identifiant sans relancer
@@ -1117,6 +1151,7 @@ async function tick($: any) {
   await syncGroup($)
   await refreshDirectory($)
   await writeEntry($)
+  await showStatus($)
   await deliverMail($)
   await sleepIfWokenIdle($, now)
   await wakeDeferred($, now)
@@ -1658,6 +1693,19 @@ export const register: Register = on => {
     const isShutdown = e.reason === 'other' && (await isStopping($))
     await writeEntry($, isShutdown ? undefined : await $.clock.now()).catch(() => undefined)
     return next(e)
+  })
+
+  on('ui.render', { component: 'StatusLine' }, async ($, e, next) => {
+    const row = statusRow($, e)
+    if (!row) return next(e)
+    const { Box } = $.ui.resolve(e)
+    if (!e.props.text) return row
+    return (
+      <Box flexDirection="column">
+        {await next(e)}
+        {row}
+      </Box>
+    )
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
