@@ -1498,6 +1498,16 @@ async function listPane($: any, e: any) {
 
 // ---------- Hooks ----------
 
+// Les clés que l'appel d'un outil porte à côté de ses paramètres (ToolCallInput).
+const CALL_KEYS = ['tool', 'tool_use_id', 'agentId', 'requestMeta']
+
+// Un paramètre que l'outil ne connaît pas (une session qui garde une ancienne
+// liste d'outils, par exemple) est refusé en le disant, jamais ignoré.
+function checkParams(e: any, tool: string, own: string[]) {
+  const unknown = Object.keys(e).filter(one => !CALL_KEYS.includes(one) && !own.includes(one))
+  if (unknown.length) throw new Error(`Paramètre inconnu pour l'outil ${tool} : ${unknown.join(', ')}. Ses paramètres : ${own.join(', ')}.`)
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     S.home = (await $.env.get('HOME')) ?? ''
@@ -1620,6 +1630,7 @@ export const register: Register = on => {
 
   on('tool.run', { tool: 'mcp__session__send' as any }, async ($, e: any) => {
     try {
+      checkParams(e, WRITE_TOOL, ['to', 'message', 'wake'])
       return { result: await sendMail($, String(e.to ?? ''), String(e.message ?? ''), wakeOf(e.wake)) }
     } catch (err: any) {
       return { deny: err?.message ?? String(err) }
@@ -1628,6 +1639,7 @@ export const register: Register = on => {
 
   on('tool.run', { tool: 'mcp__session__goal' as any }, async ($, e: any) => {
     try {
+      checkParams(e, GOAL_TOOL, ['action', 'role', 'title', 'text', 'due', 'link', 'index', 'reason'])
       return { result: await goalTool($, e) }
     } catch (err: any) {
       return { deny: err?.message ?? String(err) }
@@ -1636,6 +1648,7 @@ export const register: Register = on => {
 
   on('tool.run', { tool: 'mcp__session__role' as any }, async ($, e: any) => {
     try {
+      checkParams(e, ROLE_TOOL, ['name', 'search', 'read', 'archive', 'unarchive'])
       if (e.search !== undefined) return { result: await searchRoles($, String(e.search)) }
       if (e.read !== undefined) return { result: await readRole($, String(e.read)) }
       if (e.archive !== undefined) return { result: await archiveRole($, String(e.archive), true) }
