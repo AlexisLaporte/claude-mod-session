@@ -41,10 +41,10 @@ def dir_group(cwd):
     for folder in [path, *path.parents]:
         config = folder / DIR_CONFIG
         if config.is_file():
-            groupe = json.loads(config.read_text()).get("groupe")
-            if not isinstance(groupe, str) or not groupe.strip():
-                raise RuntimeError(f'{config} : il faut {{ "groupe": "<nom>" }}')
-            return groupe.strip()
+            group = json.loads(config.read_text()).get("group")
+            if not isinstance(group, str) or not group.strip():
+                raise RuntimeError(f'{config} : il faut {{ "group": "<nom>" }}')
+            return group.strip()
     return None
 
 
@@ -68,14 +68,14 @@ def card_group(entry):
 
 
 def is_archived(entry):
-    """Le rôle (ou, sans rôle, le nom) a sa fiche dans un dossier « _archives »."""
+    """Le rôle (ou, sans rôle, le nom) a sa fiche dans un dossier « _archive »."""
     name = entry.get("role") or entry.get("name")
     if not name:
         return False
     for folder in [Path(entry["cwd"]), *Path(entry["cwd"]).parents]:
         roles = folder / ".claude/roles"
         if roles.is_dir():
-            return any(roles.glob(f"_archives/{name}.md")) or any(roles.glob(f"*/_archives/{name}.md"))
+            return any(roles.glob(f"_archive/{name}.md")) or any(roles.glob(f"*/_archive/{name}.md"))
     return False
 
 
