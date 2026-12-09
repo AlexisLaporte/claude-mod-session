@@ -175,8 +175,19 @@ async function findDirGroup($: any, from: string = S.cwd): Promise<string | unde
   return group.trim()
 }
 
-function isFiche(one: any) {
-  return one.kind === 'file' && one.name.endsWith('.md') && !one.name.startsWith('_')
+// Le type de ce qu'une entrée de dossier désigne : un lien symbolique (un groupe
+// ou une fiche tenus dans un autre dépôt) est suivi ; un lien mort n'est rien.
+async function kindOf($: any, dir: string, one: any): Promise<string> {
+  if (one.kind !== 'other') return one.kind
+  return (await $.fs.stat(`${dir}/${one.name}`).catch(() => ({ kind: 'other' }))).kind
+}
+
+async function isFiche($: any, dir: string, one: any) {
+  return one.name.endsWith('.md') && !one.name.startsWith('_') && (await kindOf($, dir, one)) === 'file'
+}
+
+function isGroupDir(one: any) {
+  return !one.name.startsWith('_') && !one.name.startsWith('.')
 }
 
 // Les fiches : à la racine (transverses), et un niveau de sous-dossiers, un par
@@ -185,10 +196,10 @@ async function roles($: any): Promise<Role[]> {
   if (!S.rolesDir || !(await $.fs.exists(S.rolesDir))) return []
   const found: Role[] = []
   for (const one of await $.fs.list(S.rolesDir)) {
-    if (isFiche(one)) found.push({ name: one.name.slice(0, -3).normalize('NFC'), group: '', path: `${S.rolesDir}/${one.name}` })
-    if (one.kind !== 'dir' || one.name.startsWith('_') || one.name.startsWith('.')) continue
+    if (await isFiche($, S.rolesDir, one)) found.push({ name: one.name.slice(0, -3).normalize('NFC'), group: '', path: `${S.rolesDir}/${one.name}` })
+    if (!isGroupDir(one) || (await kindOf($, S.rolesDir, one)) !== 'dir') continue
     for (const inner of await $.fs.list(`${S.rolesDir}/${one.name}`)) {
-      if (isFiche(inner)) found.push({ name: inner.name.slice(0, -3).normalize('NFC'), group: one.name.normalize('NFC'), path: `${S.rolesDir}/${one.name}/${inner.name}` })
+      if (await isFiche($, `${S.rolesDir}/${one.name}`, inner)) found.push({ name: inner.name.slice(0, -3).normalize('NFC'), group: one.name.normalize('NFC'), path: `${S.rolesDir}/${one.name}/${inner.name}` })
     }
   }
   return found.sort((a, b) => a.name.localeCompare(b.name, 'fr'))
@@ -475,12 +486,12 @@ async function archivedRoles($: any): Promise<Role[]> {
     const archive = `${dir}/${ARCHIVE_DIR}`
     if (!(await $.fs.exists(archive))) return
     for (const one of await $.fs.list(archive)) {
-      if (isFiche(one)) found.push({ name: one.name.slice(0, -3).normalize('NFC'), group, path: `${archive}/${one.name}` })
+      if (await isFiche($, archive, one)) found.push({ name: one.name.slice(0, -3).normalize('NFC'), group, path: `${archive}/${one.name}` })
     }
   }
   await scan(S.rolesDir, '')
   for (const one of await $.fs.list(S.rolesDir)) {
-    if (one.kind === 'dir' && !one.name.startsWith('_') && !one.name.startsWith('.')) await scan(`${S.rolesDir}/${one.name}`, one.name.normalize('NFC'))
+    if (isGroupDir(one) && (await kindOf($, S.rolesDir, one)) === 'dir') await scan(`${S.rolesDir}/${one.name}`, one.name.normalize('NFC'))
   }
   return found
 }
