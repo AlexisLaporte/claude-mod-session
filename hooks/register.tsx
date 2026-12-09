@@ -1754,24 +1754,27 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // Une autorisation demandée : la session attend peut-être une personne.
-  on('tool.check', async ($, e, next) => {
-    const out = await next(e)
-    if (out.decision === 'ask' && !S.askingSince) {
+  // Une demande faite à la personne : Claude Code ne notifie une autorisation
+  // ou une question que s'il l'attend vraiment d'elle (pas celles que le mode
+  // auto ou le classifieur règlent seuls). L'inactivité n'en est pas une.
+  on('classic.Notification' as any, async ($: any, e: any, next: any) => {
+    const kind = String(e.notification_type ?? e.message ?? '')
+    if (/permission|elicitation/i.test(kind) && !S.askingSince) {
       S.askingSince = await $.clock.now()
       await writeEntry($).catch(() => undefined)
     }
-    return out
+    return next(e)
   })
 
-  // Un outil qui part : l'autorisation est donnée. Une question ou un plan
-  // posés à la personne : la session l'attend jusqu'à la réponse.
+  // Une question ou un plan posés à la personne : la session l'attend jusqu'à
+  // la réponse. Un outil fini : une autorisation demandée a reçu sa réponse.
   on('tool.call', async ($, e, next) => {
     const isAsking = e.tool === 'AskUserQuestion' || e.tool === 'ExitPlanMode'
     S.askingSince = isAsking ? await $.clock.now() : undefined
     await writeEntry($).catch(() => undefined)
     const out = await next(e)
-    if (isAsking) {
+    // Fini : une autorisation demandée pour cet outil a reçu sa réponse.
+    if (S.askingSince) {
       S.askingSince = undefined
       await writeEntry($).catch(() => undefined)
     }
