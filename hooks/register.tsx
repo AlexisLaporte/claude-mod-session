@@ -181,13 +181,16 @@ async function rolesDirsUp($: any): Promise<string[]> {
 //   (une nouvelle fiche va dans le premier) ;
 // - l'arbre, une liste à puces indentée : chaque rôle sous son superviseur ; une
 //   racine suivie de « (groupe X) » est un superviseur membre d'un autre groupe ;
-// - sous un titre « ## <rôle> », ce que le poste ajoute à la fiche de ce rôle.
-type Group = { name: string; path: string; folders: string[]; members: string[]; parent: Map<string, string>; extra: Map<string, string> }
+// - sous un titre « ## <rôle> », ce que le poste ajoute à la fiche de ce rôle ;
+// - le reste du texte avant ces titres (hors titre « # » du fichier) : la
+//   description du groupe, donnée à toutes ses sessions en tête de l'annuaire.
+type Group = { name: string; path: string; about: string; folders: string[]; members: string[]; parent: Map<string, string>; extra: Map<string, string> }
 let groupsDir = ''
 let groupCache: { signature: string; groups: Group[] } = { signature: '', groups: [] }
 
 function parseGroup(name: string, path: string, text: string): Group {
-  const group: Group = { name, path, folders: [], members: [], parent: new Map(), extra: new Map() }
+  const group: Group = { name, path, about: '', folders: [], members: [], parent: new Map(), extra: new Map() }
+  const about: string[] = []
   const stack: { indent: number; name: string }[] = []
   let section: string | undefined
   const sections = new Map<string, string[]>()
@@ -208,7 +211,10 @@ function parseGroup(name: string, path: string, text: string): Group {
       continue
     }
     const node = /^(\s*)[-*]\s+(.+?)\s*$/.exec(raw)
-    if (!node) continue
+    if (!node) {
+      if (!/^#\s/.test(raw)) about.push(raw)
+      continue
+    }
     const indent = node[1]!.replace(/\t/g, '  ').length
     const body = node[2]!.split(' — ')[0]!.trim()
     const outside = /\s*\(groupe\s+[^)]+\)$/.exec(body)
@@ -223,6 +229,7 @@ function parseGroup(name: string, path: string, text: string): Group {
     }
     stack.push({ indent, name: role })
   }
+  group.about = about.join('\n').replace(/\n{3,}/g, '\n\n').trim()
   for (const [role, lines] of sections) {
     const extra = lines.join('\n').trim()
     if (extra) group.extra.set(role, extra)
@@ -423,7 +430,8 @@ async function buildDirectory($: any): Promise<{ directory: Directory | null; re
   const group = focusGroup(all)
   if (!group) return { directory: null, reports: 0 }
   const mine = all.filter(one => one.group === group && one.path !== S.fiche?.path)
-  if (!mine.length) return { directory: null, reports: 0 }
+  const about = (await loadGroups($)).find(one => one.name === group)?.about ?? ''
+  if (!mine.length && !about) return { directory: null, reports: 0 }
   // Le superviseur de la session, même hors du groupe (transverse, autre groupe).
   const bossName = await supervisorOf($, S.fiche?.name)
   const boss = bossName ? all.find(one => key(one.name) === key(bossName) && one.path !== S.fiche?.path) : undefined
@@ -435,14 +443,14 @@ async function buildDirectory($: any): Promise<{ directory: Directory | null; re
   const sisters = mine.filter(one => one !== boss && !reports.includes(one) && isUnder(one, bossName))
   const rest = mine.filter(one => one !== boss && !reports.includes(one) && !sisters.includes(one))
   const sections: [string, Role[]][] = [['Ton superviseur', boss ? [boss] : []], ['Tes exécutants', reports], ['Tes sœurs (même superviseur)', sisters],
-    [reports.length || sisters.length || boss ? 'Le reste du groupe' : 'Le groupe', rest]]
+    [reports.length || sisters.length || boss ? 'Le reste du groupe' : 'Les rôles du groupe', rest]]
   const body: string[] = []
   for (const [title, list] of sections) if (list.length) body.push(`## ${title}\n${(await directoryLines($, list, false)).join('\n')}`)
   const text = `# Annuaire des rôles du groupe « ${group} »\n` +
     `(les autres sessions de ton groupe, par leur rôle, rangées d'après l'arbre du groupe ; écris-leur avec l'outil ${WRITE_TOOL}. ` +
     `Leur état et les rôles des autres groupes : outil ${ROLE_TOOL}, paramètre « search » ; une fiche entière : paramètre « read ».)\n\n` +
-    body.join('\n\n')
-  // Renvoyé seulement quand ce texte change : l'arbre, la liste des rôles ou leur phrase.
+    [about && `## Le groupe « ${group} »\n${about}`, ...body].filter(Boolean).join('\n\n')
+  // Renvoyé seulement quand ce texte change : la description, l'arbre, la liste des rôles ou leur phrase.
   return { directory: { path: `${groupsDir}/${group}/_DIRECTORY.md`, text, signature: text }, reports: reports.length }
 }
 

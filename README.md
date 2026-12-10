@@ -27,6 +27,8 @@ A group is a file of the groups folder, `~/.claude/groups/<group>.md` (`SESSION_
 ```markdown
 # Group « backend »
 
+The public API of the project and its hosting. Plan and decisions: https://example.org/backend.
+
 Fiches : /work/api/.claude/roles, /work/infra/.claude/roles
 
 - backend lead
@@ -39,6 +41,7 @@ Fiches : /work/api/.claude/roles, /work/infra/.claude/roles
 Ask the person before any migration on the production database.
 ```
 
+- The free text before the tree and the role sections: the group's description (what the project is, its current aim, where its plan lives), sent to all its sessions at the top of their directory. Unlike a folder's CLAUDE.md, it follows the team wherever its cards and folders are.
 - `Fiches :` the folders holding the cards of its roles, comma-separated; a new card goes in the first.
 - The tree: each role under its supervisor. A root followed by `(groupe X)` is a supervisor who belongs to group X, not to this one.
 - `## <role>`: what this machine adds to that role's card (approvals, who to report to, local rules), sent right under the card.

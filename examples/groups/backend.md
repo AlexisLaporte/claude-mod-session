@@ -1,5 +1,7 @@
 # Group « backend »
 
+The public API of the project and its hosting. Plan and decisions: https://example.org/backend.
+
 Fiches : ~/work/project/.claude/roles
 
 - lead
